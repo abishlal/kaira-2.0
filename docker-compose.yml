@@ -1,0 +1,39 @@
+name: kaira
+
+services:
+  models:
+    build:
+      context: ./models
+      args:
+        WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
+    image: kaira-models
+    environment:
+      CPU_THREADS: ${CPU_THREADS:-6}
+      HF_HUB_OFFLINE: "1"
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: kaira-backend
+    depends_on:
+      models:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${KAIRA_PORT:-8765}:8000"   # localhost only
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MODELS_URL: http://models:9000
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ./workspace:/app/workspace     # persona (CLAUDE.md) and long-term memory (memory.md)
+      - kaira-data:/data               # settings, history, reminders
+      - claude-config:/home/kaira/.claude   # Claude Code login
+    restart: unless-stopped
+
+volumes:
+  kaira-data:
+  claude-config:
