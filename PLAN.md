@@ -12,8 +12,13 @@ Phase 1's terminal mic loop became `backend/tests/e2e.py`, because Docker on Win
 The browser is the mic and speaker. See README.md for how to run it.
 
 Verified: the wake word fires on synthesized "Hey Jarvis" (score 0.77), Whisper transcribes in about 1 s,
-TTS and playback work, and the dashboard renders on desktop and phone. Not yet verified: real Claude replies
-(the container needs a login first) and a live mic in the browser.
+TTS and playback work, real Claude replies and tools work, and the dashboard renders on desktop and phone.
+
+**Hardening (2026-11-07), single user:** origin checks on the API and WebSocket; memory moved to a `facts` table
+with categories, update/forget tools, a dashboard Memory panel, a block on saving web-sourced facts, and recent
+context after restarts; Claude idle/turn time-outs with automatic session recovery; reminders resent until the
+dashboard confirms them; settings in the database; daily backups (7 kept); pinned base images and model checksums;
+33 automated tests in a `test` build stage. Multi-user accounts are deliberately left for later.
 
 ## Your machine (checked 2026-11-06)
 

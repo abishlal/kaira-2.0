@@ -16,6 +16,7 @@ services:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      target: runtime
     image: kaira-backend
     depends_on:
       models:
@@ -27,6 +28,7 @@ services:
         required: false
     environment:
       MODELS_URL: http://models:9000
+      KAIRA_PUBLIC_PORT: ${KAIRA_PORT:-8765}   # the dashboard's address, for the origin check
       TZ: ${TZ:-Asia/Kolkata}
     volumes:
       - ./workspace:/app/workspace     # persona (CLAUDE.md) and long-term memory (memory.md)

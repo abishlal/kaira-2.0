@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { AlarmClock, AlertTriangle, BellRing, Check, Mic, MicOff, RotateCcw, Settings as SettingsIcon, Sparkles, Square, X } from "lucide-react";
+import { AlarmClock, AlertTriangle, BellRing, Brain, Check, Mic, MicOff, RotateCcw, Settings as SettingsIcon, Sparkles, Square, X } from "lucide-react";
 import { useKaira, type KState } from "./kaira";
 import { Orb } from "./components/Orb";
 import { Transcript } from "./components/Transcript";
 import { Clock, LatencyCard, RemindersCard, SystemCard, WeatherCard } from "./components/Widgets";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { MemoryDialog } from "./components/MemoryDialog";
 
 const STATE_LABEL: Record<KState, string> = {
   idle: "Standing by",
@@ -28,6 +29,7 @@ function Pill({ ok, label, detail }: { ok: boolean | null; label: string; detail
 export default function App() {
   const k = useKaira();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [holding, setHolding] = useState(false);
   const busy = k.state === "thinking" || k.state === "speaking";
 
@@ -89,7 +91,12 @@ export default function App() {
             <Pill ok={k.claude ? k.claude.ready : null} label={`Claude${k.claude ? ` · ${k.claude.model}` : ""}`}
               detail={k.claude?.error ?? undefined} />
             <Pill ok={k.micOn} label={k.micOn ? "Mic on" : "Mic off"} />
-            <button className="icon-btn ml-1" onClick={() => setSettingsOpen(true)} aria-label="Settings"
+            <button className="btn-ghost ml-1 px-2.5 py-1.5 text-xs" onClick={() => setMemoryOpen(true)}
+              aria-label={`Memory, ${k.facts.length} facts`}>
+              <Brain className="h-4 w-4" /> Memory
+              <span className="font-mono text-slate-500">{k.facts.length}</span>
+            </button>
+            <button className="icon-btn" onClick={() => setSettingsOpen(true)} aria-label="Settings"
               disabled={!k.settings}>
               <SettingsIcon className="h-4 w-4" />
             </button>
@@ -213,6 +220,8 @@ export default function App() {
           </aside>
         </main>
       </div>
+
+      <MemoryDialog open={memoryOpen} onClose={() => setMemoryOpen(false)} facts={k.facts} api={k.memory} />
 
       {k.settings && (
         <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} settings={k.settings}

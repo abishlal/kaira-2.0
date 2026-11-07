@@ -5,6 +5,7 @@ Barge-in: speech detected while thinking/speaking cancels the reply and starts l
 """
 
 import asyncio
+import itertools
 import logging
 import time
 from collections import deque
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from main import Context
 
 log = logging.getLogger("kaira.session")
+_SESSION_IDS = itertools.count(1)
 
 FRAME_S = FRAME / 16000           # 0.08 s
 END_SILENCE = 9                   # 0.72 s of silence ends a turn
@@ -55,6 +57,7 @@ class Session:
         self._turn = 0
         self.closed = False
         self.connected_at = time.monotonic()
+        self.sid = next(_SESSION_IDS)
 
     # ---------- reminder announcements ----------
     async def announce(self, text: str, max_wait: float = 120) -> bool:
@@ -133,6 +136,11 @@ class Session:
             await self.barge_in(listen=False)
         elif kind == "playback_done":
             self._playback_done.set()
+        elif kind == "alert_ack":
+            try:
+                self.ctx.hub.ack_alert(int(msg.get("id")))
+            except (TypeError, ValueError):
+                pass
         elif kind == "reset":
             await self.barge_in(listen=False)
             await self.ctx.brain.reset()
@@ -234,7 +242,8 @@ class Session:
     # ---------- one turn ----------
     async def _run_turn(self, audio: np.ndarray | None = None, text: str | None = None) -> None:
         self._turn += 1
-        turn = self._turn
+        turn = f"{self.sid}.{self._turn}"
+        log.info("turn %s started (%s)", turn, "voice" if audio is not None else "typed")
         t0 = time.perf_counter()
         timings: dict[str, int] = {}
         spoken: list[str] = []
@@ -279,9 +288,15 @@ class Session:
                         await self.send({"type": "error", "message": ev["message"]})
                         await self.ctx.hub.broadcast_claude()
                         if not full.strip():
-                            login = "login" in ev["message"].lower()
-                            full = ("I'm not logged in to Claude yet. The dashboard shows how to fix that."
-                                    if login else "Sorry, I couldn't reach Claude. Check the dashboard for details.")
+                            msg = ev["message"].lower()
+                            if ev.get("timeout"):
+                                full = "Sorry, that took too long. Please ask me again."
+                            elif "login" in msg:
+                                full = "I'm not logged in to Claude yet. The dashboard shows how to fix that."
+                            elif "still finishing" in msg:
+                                full = "One moment, I'm still finishing the last answer."
+                            else:
+                                full = "Sorry, I couldn't reach Claude. Check the dashboard for details."
                             sentences.put_nowait(full)
                     elif ev["type"] == "done":
                         timings["brain_ms"] = int(ev.get("duration_ms") or 0)
@@ -299,6 +314,7 @@ class Session:
             await self.send({"type": "transcript", "id": reply_id, "role": "assistant", "text": full.strip(),
                              "final": True})
             timings["total_ms"] = int((time.perf_counter() - t0) * 1000)
+            log.info("turn %s done: %s", turn, " ".join(f"{k}={v}" for k, v in timings.items()))
             await self.send({"type": "latency", **timings})
             await self.send({"type": "audio_end"})
 
@@ -312,6 +328,7 @@ class Session:
             await self.set_state("idle")
             self._arm_follow_up()
         except asyncio.CancelledError:
+            log.info("turn %s interrupted", turn)
             partial = " ".join(spoken)
             if partial:
                 self.ctx.db.add_message("assistant", partial + " …")

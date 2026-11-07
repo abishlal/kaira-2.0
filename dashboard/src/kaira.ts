@@ -75,6 +75,15 @@ export interface Latency {
   total_ms?: number;
 }
 
+export interface Fact {
+  id: number;
+  text: string;
+  category: string;
+  source: string;
+  created: number;
+  updated: number;
+}
+
 export interface Alert {
   id: number;
   text: string;
@@ -107,10 +116,12 @@ export function useKaira() {
   const [micOn, setMicOn] = useState(false);
   const [wakeFlash, setWakeFlash] = useState(0);
   const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [facts, setFacts] = useState<Fact[]>([]);
 
   const ws = useRef<WebSocket | null>(null);
   const player = useRef(new Player());
   const mic = useRef<Mic | null>(null);
+  const alertIds = useRef(new Set<number>());
 
   const send = useCallback((msg: object) => {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(msg));
@@ -193,6 +204,7 @@ export function useKaira() {
             if (m.name === "system") setSystem(m.data);
             else if (m.name === "weather") setWeather(m.data);
             else if (m.name === "reminders") setReminders(m.data);
+            else if (m.name === "memory") setFacts(m.data);
             break;
           case "settings":
             setSettings(m.settings);
@@ -206,8 +218,12 @@ export function useKaira() {
             break;
           case "alert": {
             const a: Alert = { id: m.id, text: m.text, due: m.due, late: m.late };
+            const isNew = !alertIds.current.has(a.id);
+            alertIds.current.add(a.id);
             setAlerts((prev) => [...prev.filter((p) => p.id !== a.id), a]);
-            player.current.chime();
+            // Tell the backend the alert reached the screen; until then it keeps resending.
+            sock.send(JSON.stringify({ type: "alert_ack", id: a.id }));
+            if (isNew) player.current.chime();
             if (document.hidden && "Notification" in window && Notification.permission === "granted") {
               new Notification("Kaira reminder", { body: a.text, tag: `kaira-${a.id}`, icon: "/favicon.svg" });
             }
@@ -299,11 +315,34 @@ export function useKaira() {
     if (action === "snooze") await fetch(`/api/reminders/${id}/snooze?minutes=10`, { method: "POST" });
   }, []);
 
+  const memory = {
+    add: async (text: string, category: string) => {
+      const r = await fetch("/api/memory", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text, category }),
+      });
+      if (!r.ok) throw new Error("Couldn't save");
+    },
+    edit: async (id: number, patch: { text?: string; category?: string }) => {
+      const r = await fetch(`/api/memory/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!r.ok) throw new Error("Couldn't update");
+    },
+    remove: async (id: number) => {
+      const r = await fetch(`/api/memory/${id}`, { method: "DELETE" });
+      if (!r.ok) throw new Error("Couldn't delete");
+    },
+  };
+
   const levels = useCallback(() => ({ mic: mic.current?.level ?? 0, out: player.current.level() }), []);
 
   return {
     connected, state, messages, settings, voices, claude, modelsOk, wakeWord, wakeOk, system, weather,
-    reminders, latency, tool, error, micOn, wakeFlash, alerts,
+    reminders, latency, tool, error, micOn, wakeFlash, alerts, facts, memory,
     startMic, stopMic, sendText, pttDown, pttUp, cancel, reset, updateSettings, reminderAction, alertAction, levels,
     clearError: () => setError(null),
   };

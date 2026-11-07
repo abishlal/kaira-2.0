@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 data/
 .venv/
+
+# personal memory (now lives in the database)
+workspace/memory.md*

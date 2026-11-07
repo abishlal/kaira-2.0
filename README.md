@@ -42,11 +42,18 @@ The login is stored in the `claude-config` Docker volume, so it survives restart
 
 - **Interrupt:** start talking while Kaira speaks, or click **Stop**.
 - **Type:** use the box under the conversation.
-- **New chat:** starts a fresh Claude session and reloads persona and memory.
+- **New chat:** starts a fresh Claude session and reloads persona and memory. After a restart (not New chat),
+  Kaira also gets your last 20 messages so it can pick up where you left off.
+- **Memory** (brain icon in the header): everything Kaira remembers about you, grouped by category. Add, edit,
+  recategorize or forget facts there, or just tell Kaira ("I moved to Bangalore", "forget that I like tea").
+  Kaira updates an existing fact rather than piling up contradictions, and never saves things it read on the web.
+- **Slow or stuck replies:** if Claude goes quiet for 45 s (or a turn passes 2 min), Kaira says so, starts a fresh
+  Claude session with your recent context, and is ready for the next question.
 - **Reminders with a time** ("wake me in 5 minutes", "remind me at 7 pm") chime, show a banner with
   **Done / Snooze 10 min**, and are spoken out loud when due. They only fire while a dashboard tab is open.
   Anything that came due while it was closed is announced as a missed reminder when you reopen it (up to 12 h late).
   If the tab is in the background, you also get a system notification (the browser asks once).
+  A reminder only counts as delivered once the dashboard confirms it; otherwise the banner is resent every minute.
   Times are to the minute, so "in 30 seconds" fires within about a minute.
 
 Try saying: "What's the weather tomorrow?", "Remind me to call Mom at 7 pm", "Remember that I prefer Celsius",
@@ -57,7 +64,7 @@ Try saying: "What's the weather tomorrow?", "Remind me to call Mom at 7 pm", "Re
 | What | Where |
 |---|---|
 | Personality and rules | `workspace/CLAUDE.md` (click New chat after editing) |
-| Long-term memory | `workspace/memory.md` (Kaira adds to it, and you can edit it) |
+| Long-term memory | The **Memory** panel (stored in the database; the old `workspace/memory.md` was imported once and renamed to `memory.md.imported`) |
 | Voice, speed, model, city, mode | Settings (gear icon) |
 | Speech model, CPU threads, port, time zone | `.env` (copy from `.env.example`, then run `docker compose up -d --build`) |
 | Tools | `backend/tools.py` |
@@ -65,17 +72,34 @@ Try saying: "What's the weather tomorrow?", "Remind me to call Mom at 7 pm", "Re
 Claude can only use Kaira's tools plus web search and fetch. Shell, file and edit tools are blocked, so a misheard
 command can't touch your machine.
 
-## Testing without a mic
+## Tests
+
+Automated tests (memory, reminders, time-outs and recovery, origin checks, backups, speech text handling) run in a
+separate test image. They use a fake Claude, so they cost nothing and need no login or models:
 
 ```bash
-docker compose cp backend/tests/e2e.py backend:/tmp/e2e.py
+docker build -f backend/Dockerfile --target test -t kaira-test .
 ```
 ```bash
-docker compose exec -T backend python /tmp/e2e.py "what is two plus two"
+docker run --rm kaira-test
 ```
 
-The test synthesizes "Hey Jarvis" plus your question, streams it in like a mic would, and prints every event
+To try the real thing without a mic (this uses Claude and adds to your chat history):
+
+```bash
+docker compose exec -T backend python tests/e2e.py "what is two plus two"
+```
+
+It synthesizes "Hey Jarvis" plus your question, streams it in like a mic would, and prints every event
 with timings. Use `--text "hello"` to skip audio, or `--mode handsfree` to skip the wake word.
+
+## Safety and backups
+
+- Only the dashboard itself can use Kaira's API and voice socket. Other websites open in your browser get
+  `403` / a closed socket, so a random page can't listen in or change settings.
+- The database (memory, reminders, history, settings) is backed up once a day into the `kaira-data` volume at
+  `/data/backups`, keeping the last 7 days. To copy the backups out:
+  `docker compose cp backend:/data/backups ./backups`
 
 ## Useful commands
 
@@ -86,7 +110,8 @@ docker compose logs -f backend
 docker compose down
 ```
 
-`docker compose down -v` also deletes the volumes: your Claude login, settings, history and reminders.
+`docker compose down -v` also deletes the volumes: your Claude login, memory, settings, history, reminders
+and the backups. Copy the backups out first.
 
 ## Notes
 

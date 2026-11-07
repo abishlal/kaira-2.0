@@ -1,9 +1,16 @@
-"""Paths, environment and user settings (persisted to /data/settings.json)."""
+"""Paths, environment and user settings (stored in SQLite, cached in memory)."""
 
 import json
+import logging
 import os
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from db import DB
+
+log = logging.getLogger("kaira.config")
 
 DATA_DIR = Path(os.environ.get("KAIRA_DATA", "./data"))
 WORKSPACE = Path(os.environ.get("KAIRA_WORKSPACE", "../workspace"))
@@ -13,8 +20,9 @@ WAKE_WORD = os.environ.get("KAIRA_WAKE_WORD", "hey_jarvis")
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 WORKSPACE.mkdir(parents=True, exist_ok=True)
-SETTINGS_FILE = DATA_DIR / "settings.json"
-MEMORY_FILE = WORKSPACE / "memory.md"
+BACKUP_DIR = DATA_DIR / "backups"
+LEGACY_SETTINGS_FILE = DATA_DIR / "settings.json"
+LEGACY_MEMORY_FILE = WORKSPACE / "memory.md"
 PERSONA_FILE = WORKSPACE / "CLAUDE.md"
 
 DEFAULTS = {
@@ -40,19 +48,23 @@ _TYPES = {
 }
 
 _lock = threading.Lock()
+_db: "DB | None" = None
 _settings: dict | None = None
+
+
+def init(db: "DB") -> None:
+    """Attach the settings store and run one-time imports from the old file-based storage."""
+    global _db, _settings
+    _db, _settings = db, None
+    _import_legacy_settings(db)
+    _import_legacy_memory(db)
 
 
 def get_settings() -> dict:
     global _settings
     with _lock:
         if _settings is None:
-            stored = {}
-            if SETTINGS_FILE.exists():
-                try:
-                    stored = json.loads(SETTINGS_FILE.read_text("utf-8"))
-                except (OSError, ValueError):
-                    stored = {}
+            stored = (_db.get_kv("settings", {}) if _db else {}) or {}
             _settings = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}}
         return dict(_settings)
 
@@ -70,6 +82,36 @@ def update_settings(patch: dict) -> dict:
             current[key] = coerced
     global _settings
     with _lock:
+        if _db:
+            _db.set_kv("settings", current)  # single atomic SQLite write
         _settings = current
-        SETTINGS_FILE.write_text(json.dumps(current, indent=2), "utf-8")
     return dict(current)
+
+
+def _import_legacy_settings(db: "DB") -> None:
+    if not LEGACY_SETTINGS_FILE.exists() or db.get_kv("settings") is not None:
+        return
+    try:
+        stored = json.loads(LEGACY_SETTINGS_FILE.read_text("utf-8"))
+        db.set_kv("settings", {k: v for k, v in stored.items() if k in DEFAULTS})
+        LEGACY_SETTINGS_FILE.rename(LEGACY_SETTINGS_FILE.with_suffix(".json.imported"))
+        log.info("imported settings.json into the database")
+    except (OSError, ValueError) as e:
+        log.warning("could not import settings.json: %s", e)
+
+
+def _import_legacy_memory(db: "DB") -> None:
+    if not LEGACY_MEMORY_FILE.exists() or db.get_kv("memory_imported"):
+        return
+    count = 0
+    for line in LEGACY_MEMORY_FILE.read_text("utf-8").splitlines():
+        fact = line.strip().lstrip("-*").strip()
+        if fact and not db.similar_facts(fact, threshold=0.9):
+            db.add_fact(fact, "other", source="import")
+            count += 1
+    db.set_kv("memory_imported", True)
+    try:
+        LEGACY_MEMORY_FILE.rename(LEGACY_MEMORY_FILE.with_name("memory.md.imported"))
+    except OSError as e:
+        log.warning("imported memory.md but could not rename it: %s", e)
+    log.info("imported %d facts from memory.md", count)
