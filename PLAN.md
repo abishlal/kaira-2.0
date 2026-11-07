@@ -20,6 +20,12 @@ context after restarts; Claude idle/turn time-outs with automatic session recove
 dashboard confirms them; settings in the database; daily backups (7 kept); pinned base images and model checksums;
 33 automated tests in a `test` build stage. Multi-user accounts are deliberately left for later.
 
+**Added (2026-11-07):** repeating reminders (daily, weekdays, weekends, chosen weekdays, monthly) and a
+morning briefing (scheduled, catch-up until noon, "good morning" on request). 69 tests. Kept "Hey Jarvis" as
+the wake word for now; options for "Hey Kaira" later: Whisper-based phrase matching (no training) or a
+trained openWakeWord model. Storage stays SQLite; a hybrid with sqlite-vec comes if conversation or document
+search is added.
+
 ## Your machine (checked 2026-11-06)
 
 | Item | Found | Impact |

@@ -77,8 +77,14 @@ def run_check(hub):
     asyncio.run(go())
 
 
+def fake_ctx(db):
+    async def widget(name):
+        return db.list_reminders() if name == "reminders" else None
+    return SimpleNamespace(db=db, widget=widget)
+
+
 def make_hub(db):
-    hub = main.Hub(SimpleNamespace(db=db))
+    hub = main.Hub(fake_ctx(db))
     session = FakeSession()
     hub.sessions.add(session)
     return hub, session
@@ -101,14 +107,39 @@ def test_reminder_waits_for_confirmation_and_resends(db, monkeypatch):
     run_check(hub)  # still not confirmed: banner again, no second announcement
     assert len(session.sent) == 2 and len(session.spoken) == 1
 
-    hub.ack_alert(rid)
+    asyncio.run(hub.ack_alert(rid))
     assert db.due_reminders(due_in(1)) == []
     run_check(hub)
     assert len(session.sent) == 2
 
 
+def test_repeating_reminder_alert_moves_to_tomorrow(db):
+    hub, session = make_hub(db)
+    rid = db.add_reminder("Tablets", due_in(-1), "daily")
+    run_check(hub)
+    asyncio.run(hub.ack_alert(rid))
+    nxt = db.get_reminder(rid)
+    assert not nxt["done"] and nxt["due"][:10] == (dt.date.today() + dt.timedelta(days=1)).isoformat()
+    assert {m.get("name") for m in session.sent} >= {"reminders"}  # the widget shows the new time
+
+
+def test_banner_done_for_repeating_reminder_keeps_tomorrow(client):
+    rid = main.ctx.db.add_reminder("Tablets", due_in(-1), "daily")
+    first = main.ctx.db.get_reminder(rid)["due"]
+    main.ctx.db.alert_delivered(rid)
+    tomorrow = main.ctx.db.get_reminder(rid)["due"]
+    assert client.post(f"/api/reminders/{rid}/done?occurrence={first}", headers=GOOD).json()["ok"]
+    assert main.ctx.db.get_reminder(rid)["due"] == tomorrow
+    client.delete(f"/api/reminders/{rid}", headers=GOOD)
+
+
+def test_play_briefing_needs_an_open_dashboard(client):
+    assert client.post("/api/briefing", headers=GOOD).status_code == 409
+    assert client.post("/api/briefing", headers=EVIL).status_code == 403
+
+
 def test_reminder_without_dashboard_stays_pending(db):
-    hub = main.Hub(SimpleNamespace(db=db))
+    hub = main.Hub(fake_ctx(db))
     rid = db.add_reminder("Call Mom", due_in(-1))
     run_check(hub)
     assert [r["id"] for r in db.due_reminders(due_in(1))] == [rid]

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { X } from "lucide-react";
+import { Sunrise, X } from "lucide-react";
 import type { Settings } from "../kaira";
 
 const ACCENTS: Record<string, string> = { a: "American", b: "British" };
@@ -19,6 +19,7 @@ export function SettingsDialog({
   voices,
   onChange,
   wakeWord,
+  onPlayBriefing,
 }: {
   open: boolean;
   onClose: () => void;
@@ -26,10 +27,24 @@ export function SettingsDialog({
   voices: string[];
   onChange: (patch: Partial<Settings>) => void;
   wakeWord: string;
+  onPlayBriefing: () => Promise<string | null>;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [city, setCity] = useState(settings.city);
   const [name, setName] = useState(settings.user_name);
+  const [briefingMsg, setBriefingMsg] = useState<string | null>(null);
+
+  const toggleDay = (d: number) => {
+    const days = settings.briefing_days.includes(d)
+      ? settings.briefing_days.filter((x) => x !== d)
+      : [...settings.briefing_days, d].sort();
+    onChange({ briefing_days: days });
+  };
+
+  const playNow = async () => {
+    const err = await onPlayBriefing();
+    setBriefingMsg(err ?? "Playing now. Close this to listen.");
+  };
 
   useEffect(() => {
     const d = ref.current;
@@ -37,6 +52,7 @@ export function SettingsDialog({
     if (open && !d.open) {
       setCity(settings.city);
       setName(settings.user_name);
+      setBriefingMsg(null);
       d.showModal();
     } else if (!open && d.open) d.close();
   }, [open, settings.city, settings.user_name]);
@@ -128,6 +144,46 @@ export function SettingsDialog({
             onChange={(e) => setName(e.target.value)}
             onBlur={() => name !== settings.user_name && onChange({ user_name: name })} />
         </Field>
+
+        <section className="space-y-3 rounded-xl border border-white/10 p-4" aria-labelledby="briefing-heading">
+          <label className="flex cursor-pointer items-center justify-between gap-4">
+            <span>
+              <span id="briefing-heading" className="block text-sm font-medium">Morning briefing</span>
+              <span className="block text-[11px] text-slate-400">
+                Weather, today's reminders and anything overdue, spoken once a day. If the dashboard is closed at
+                that time, it plays when you open it later that morning.
+              </span>
+            </span>
+            <input type="checkbox" checked={settings.briefing_enabled} className="h-5 w-5 shrink-0 accent-cyan-400"
+              onChange={(e) => onChange({ briefing_enabled: e.target.checked })} />
+          </label>
+          <div className={`flex flex-wrap items-center gap-3 ${settings.briefing_enabled ? "" : "opacity-50"}`}>
+            <input type="time" className="input w-32" value={settings.briefing_time} aria-label="Briefing time"
+              disabled={!settings.briefing_enabled}
+              onChange={(e) => e.target.value && onChange({ briefing_time: e.target.value })} />
+            <div className="flex gap-1" role="group" aria-label="Briefing days">
+              {["M", "T", "W", "T", "F", "S", "S"].map((label, d) => {
+                const on = settings.briefing_days.includes(d);
+                return (
+                  <button key={d} type="button" aria-pressed={on} disabled={!settings.briefing_enabled}
+                    aria-label={["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][d]}
+                    onClick={() => toggleDay(d)}
+                    className={`h-8 w-8 rounded-full border text-xs font-medium transition ${
+                      on ? "border-glow-cyan/70 bg-glow-cyan/15 text-slate-100" : "border-white/10 text-slate-400 hover:border-white/25"
+                    }`}>
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" className="btn-ghost py-1.5 text-sm" onClick={playNow}>
+              <Sunrise className="h-4 w-4" /> Play now
+            </button>
+            {briefingMsg && <p className="text-[11px] text-slate-400" role="status">{briefingMsg}</p>}
+          </div>
+        </section>
       </div>
     </dialog>
   );

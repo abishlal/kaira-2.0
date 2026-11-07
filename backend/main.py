@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import briefing
 import config
 import system_stats
 import weather
@@ -39,6 +40,7 @@ class Hub:
         self.ctx = ctx
         self.sessions: set[Session] = set()
         self._alerts_sent: dict[int, float] = {}  # reminder id -> monotonic time last sent (awaiting ack)
+        self._briefing_task: asyncio.Task | None = None
 
     async def broadcast(self, msg: dict) -> None:
         await asyncio.gather(*(s.send(msg) for s in list(self.sessions)), return_exceptions=True)
@@ -63,13 +65,41 @@ class Hub:
 
     # ---------- reminders ----------
     async def loop_reminders(self) -> None:
-        """Every 5 s: send due reminders. They stay pending until a dashboard confirms it showed the alert."""
+        """Every 5 s: send due reminders (they stay pending until a dashboard confirms the alert),
+        then check whether the morning briefing is due."""
         while True:
             await asyncio.sleep(5)
             try:
                 await self.check_reminders()
             except Exception:
                 log.exception("reminder check failed")
+            try:
+                await self.check_briefing()
+            except Exception:
+                log.exception("briefing check failed")
+
+    # ---------- morning briefing ----------
+    def _newest_session(self) -> Session | None:
+        live = [s for s in self.sessions if not s.closed]
+        return max(live, key=lambda s: s.connected_at) if live else None
+
+    async def check_briefing(self, now: dt.datetime | None = None) -> bool:
+        now = now or dt.datetime.now()
+        if self._newest_session() is None:
+            return False  # catch up when the dashboard opens, within the morning window
+        if not briefing.is_due(get_settings(), now, self.ctx.db.get_kv("briefing_last")):
+            return False
+        return await self.start_briefing(now)
+
+    async def start_briefing(self, now: dt.datetime | None = None) -> bool:
+        target = self._newest_session()
+        if target is None or (self._briefing_task and not self._briefing_task.done()):
+            return False
+        # Mark today first so a slow or interrupted briefing never repeats; "play now" also counts for today.
+        self.ctx.db.set_kv("briefing_last", (now or dt.datetime.now()).date().isoformat())
+        log.info("morning briefing started in session %s", target.sid)
+        self._briefing_task = asyncio.create_task(target.briefing())
+        return True
 
     async def check_reminders(self) -> None:
         live = [s for s in self.sessions if not s.closed]
@@ -79,7 +109,11 @@ class Hub:
         for r in self.ctx.db.due_reminders(now.isoformat(timespec="minutes")):
             rid, due = r["id"], dt.datetime.fromisoformat(r["due"])
             if now - due > ALERT_MAX_LATE:
-                self.ctx.db.mark_notified(rid)  # too stale to announce; it stays in the list
+                # Too stale to announce. A one-off stays in the list; a repeating one skips to its next time.
+                self.ctx.db.alert_delivered(rid)
+                self._alerts_sent.pop(rid, None)
+                if self.ctx.db.get_reminder(rid)["repeat"]:
+                    await self.broadcast_widget("reminders")  # its next time changed
                 continue
             last = self._alerts_sent.get(rid)
             if last is not None and time.monotonic() - last < ALERT_RESEND_S:
@@ -96,11 +130,13 @@ class Hub:
                 log.warning("reminder %s not confirmed, resending", rid)
             self._alerts_sent[rid] = time.monotonic()
 
-    def ack_alert(self, rid: int) -> None:
+    async def ack_alert(self, rid: int) -> None:
         if rid in self._alerts_sent:
-            self.ctx.db.mark_notified(rid)
+            self.ctx.db.alert_delivered(rid)  # a repeating reminder moves on to its next time here
             del self._alerts_sent[rid]
             log.info("reminder %s confirmed by dashboard", rid)
+            if self.ctx.db.get_reminder(rid)["repeat"]:
+                await self.broadcast_widget("reminders")
 
     def forget_alert(self, rid: int) -> None:
         self._alerts_sent.pop(rid, None)
@@ -217,6 +253,16 @@ async def write_settings(patch: dict):
     return after
 
 
+# ---------- morning briefing ----------
+@app.post("/api/briefing")
+async def play_briefing():
+    """Play the briefing now in the newest open dashboard."""
+    ok = await ctx.hub.start_briefing()
+    if not ok:
+        raise HTTPException(409, "No open dashboard, or a briefing is already playing.")
+    return {"ok": True}
+
+
 # ---------- reminders ----------
 @app.delete("/api/reminders/{rid}")
 async def delete_reminder(rid: int):
@@ -227,8 +273,8 @@ async def delete_reminder(rid: int):
 
 
 @app.post("/api/reminders/{rid}/done")
-async def done_reminder(rid: int):
-    ok = ctx.db.complete_reminder(rid)
+async def done_reminder(rid: int, occurrence: str | None = None):
+    ok = ctx.db.complete_reminder(rid, occurrence)
     ctx.hub.forget_alert(rid)
     await ctx.hub.broadcast_widget("reminders")
     return {"ok": ok}

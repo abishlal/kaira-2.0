@@ -142,7 +142,7 @@ export default function App() {
                   </p>
                 </div>
                 <div className="flex gap-2">
-                  <button className="btn-primary py-2 text-sm" onClick={() => k.alertAction(a.id, "done")}>
+                  <button className="btn-primary py-2 text-sm" onClick={() => k.alertAction(a.id, "done", a.due)}>
                     <Check className="h-4 w-4" /> Done
                   </button>
                   <button className="btn-ghost py-2" onClick={() => k.alertAction(a.id, "snooze")}>
@@ -225,7 +225,7 @@ export default function App() {
 
       {k.settings && (
         <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} settings={k.settings}
-          voices={k.voices} onChange={k.updateSettings} wakeWord={k.wakeWord} />
+          voices={k.voices} onChange={k.updateSettings} wakeWord={k.wakeWord} onPlayBriefing={k.playBriefing} />
       )}
     </div>
   );

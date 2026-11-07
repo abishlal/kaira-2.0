@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from fastapi import WebSocket
 
+import briefing
 from config import get_settings
 from listening import FRAME, VoiceActivity, WakeWord
 from speech import SentenceSplitter, clean_for_speech
@@ -59,15 +60,29 @@ class Session:
         self.connected_at = time.monotonic()
         self.sid = next(_SESSION_IDS)
 
-    # ---------- reminder announcements ----------
-    async def announce(self, text: str, max_wait: float = 120) -> bool:
-        """Speak `text` once Kaira is free (not listening, thinking or speaking). Returns False if it never got a turn."""
+    # ---------- things Kaira says on its own ----------
+    async def _wait_until_free(self, max_wait: float) -> bool:
+        """Wait until Kaira isn't listening, thinking or speaking. False if the dashboard closed or time ran out."""
         deadline = time.monotonic() + max_wait
         while self.state != "idle" or self._listening or (self._task and not self._task.done()):
             if self.closed or time.monotonic() > deadline:
                 return False
             await asyncio.sleep(0.5)
+        return not self.closed
+
+    async def announce(self, text: str, max_wait: float = 120) -> bool:
+        """Speak `text` once Kaira is free. Returns False if it never got a turn."""
+        if not await self._wait_until_free(max_wait):
+            return False
         self._task = asyncio.create_task(self._announce(text))
+        return True
+
+    async def briefing(self, max_wait: float = 300) -> bool:
+        """Give the morning briefing (Claude words it from fresh data) once Kaira is free."""
+        if not await self._wait_until_free(max_wait):
+            return False
+        data = await briefing.gather(self.ctx.db, get_settings()["city"])
+        self._task = asyncio.create_task(self._run_turn(text=briefing.prompt(data), internal=True))
         return True
 
     async def _announce(self, text: str) -> None:
@@ -138,7 +153,7 @@ class Session:
             self._playback_done.set()
         elif kind == "alert_ack":
             try:
-                self.ctx.hub.ack_alert(int(msg.get("id")))
+                await self.ctx.hub.ack_alert(int(msg.get("id")))
             except (TypeError, ValueError):
                 pass
         elif kind == "reset":
@@ -240,10 +255,12 @@ class Session:
             await self.set_state("idle")
 
     # ---------- one turn ----------
-    async def _run_turn(self, audio: np.ndarray | None = None, text: str | None = None) -> None:
+    async def _run_turn(self, audio: np.ndarray | None = None, text: str | None = None,
+                        internal: bool = False) -> None:
+        """One question and answer. `internal`: Kaira's own prompt (the briefing), not shown or saved as a user message."""
         self._turn += 1
         turn = f"{self.sid}.{self._turn}"
-        log.info("turn %s started (%s)", turn, "voice" if audio is not None else "typed")
+        log.info("turn %s started (%s)", turn, "voice" if audio is not None else "briefing" if internal else "typed")
         t0 = time.perf_counter()
         timings: dict[str, int] = {}
         spoken: list[str] = []
@@ -262,8 +279,10 @@ class Session:
                     self._arm_follow_up()
                     return
             assert text is not None
-            self.ctx.db.add_message("user", text)
-            await self.send({"type": "transcript", "id": f"u{reply_id}", "role": "user", "text": text, "final": True})
+            if not internal:
+                self.ctx.db.add_message("user", text)
+                await self.send({"type": "transcript", "id": f"u{reply_id}", "role": "user", "text": text,
+                                 "final": True})
 
             sentences: asyncio.Queue = asyncio.Queue()
             audio_info = {"secs": 0.0, "first_at": None}

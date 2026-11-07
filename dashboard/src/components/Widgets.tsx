@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   Bell, Check, Cloud, CloudDrizzle, CloudFog, CloudLightning, CloudRain, CloudSnow, CloudSun, Cpu, Gauge,
-  HardDrive, MemoryStick, Sun, Thermometer, Trash2,
+  HardDrive, MemoryStick, Repeat, Sun, Thermometer, Trash2,
 } from "lucide-react";
 import type { Latency, Reminder, SystemStats, Weather } from "../kaira";
 import { Panel } from "./Panel";
@@ -153,13 +153,24 @@ export function RemindersCard({
                 <div className="min-w-0 flex-1">
                   <p className="text-sm text-slate-200">{r.text}</p>
                   {r.due && (
-                    <p className={`text-[11px] ${overdue ? "text-rose-300" : "text-slate-400"}`}>{formatDue(r.due)}</p>
+                    <p className={`flex flex-wrap items-center gap-x-1.5 text-[11px] ${overdue ? "text-rose-300" : "text-slate-400"}`}>
+                      {r.repeat_label && (
+                        <span className="inline-flex items-center gap-1 text-glow-cyan/90">
+                          <Repeat className="h-3 w-3" aria-hidden /> {r.repeat_label} ·
+                        </span>
+                      )}
+                      <span>{r.repeat_label ? `next ${formatDue(r.due)}` : formatDue(r.due)}</span>
+                    </p>
                   )}
                 </div>
-                <button className="icon-btn" onClick={() => onAction(r.id, "done")} aria-label={`Mark "${r.text}" done`}>
+                <button className="icon-btn" onClick={() => onAction(r.id, "done")}
+                  aria-label={r.repeat_label ? `Done for now: "${r.text}" (skips to the next time)` : `Mark "${r.text}" done`}
+                  title={r.repeat_label ? "Done for now (skips to the next time)" : "Done"}>
                   <Check className="h-4 w-4" />
                 </button>
-                <button className="icon-btn" onClick={() => onAction(r.id, "delete")} aria-label={`Delete "${r.text}"`}>
+                <button className="icon-btn" onClick={() => onAction(r.id, "delete")}
+                  aria-label={r.repeat_label ? `Stop and delete "${r.text}"` : `Delete "${r.text}"`}
+                  title={r.repeat_label ? "Stop repeating and delete" : "Delete"}>
                   <Trash2 className="h-4 w-4" />
                 </button>
               </li>

@@ -21,6 +21,9 @@ export interface Settings {
   model: "haiku" | "sonnet" | "opus";
   wake_threshold: number;
   user_name: string;
+  briefing_enabled: boolean;
+  briefing_time: string;
+  briefing_days: number[];
 }
 
 export interface ClaudeStatus {
@@ -65,6 +68,8 @@ export interface Reminder {
   text: string;
   due: string | null;
   done: number;
+  repeat?: string | null;
+  repeat_label?: string | null;
 }
 
 export interface Latency {
@@ -309,10 +314,19 @@ export function useKaira() {
     });
   }, []);
 
-  const alertAction = useCallback(async (id: number, action: "done" | "snooze" | "dismiss") => {
+  const alertAction = useCallback(async (id: number, action: "done" | "snooze" | "dismiss", due?: string) => {
     setAlerts((prev) => prev.filter((a) => a.id !== id));
-    if (action === "done") await fetch(`/api/reminders/${id}/done`, { method: "POST" });
+    // `occurrence` tells the backend which time this banner was for, so a repeating reminder isn't skipped twice.
+    const occurrence = due ? `?occurrence=${encodeURIComponent(due)}` : "";
+    if (action === "done") await fetch(`/api/reminders/${id}/done${occurrence}`, { method: "POST" });
     if (action === "snooze") await fetch(`/api/reminders/${id}/snooze?minutes=10`, { method: "POST" });
+  }, []);
+
+  const playBriefing = useCallback(async (): Promise<string | null> => {
+    const r = await fetch("/api/briefing", { method: "POST" });
+    if (r.ok) return null;
+    const body = await r.json().catch(() => ({}));
+    return body.detail ?? "Couldn't start the briefing.";
   }, []);
 
   const memory = {
@@ -343,7 +357,7 @@ export function useKaira() {
   return {
     connected, state, messages, settings, voices, claude, modelsOk, wakeWord, wakeOk, system, weather,
     reminders, latency, tool, error, micOn, wakeFlash, alerts, facts, memory,
-    startMic, stopMic, sendText, pttDown, pttUp, cancel, reset, updateSettings, reminderAction, alertAction, levels,
+    startMic, stopMic, sendText, pttDown, pttUp, cancel, reset, updateSettings, reminderAction, alertAction, playBriefing, levels,
     clearError: () => setError(null),
   };
 }

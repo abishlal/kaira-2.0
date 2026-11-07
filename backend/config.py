@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,7 +35,21 @@ DEFAULTS = {
     "model": os.environ.get("KAIRA_MODEL", "haiku"),
     "wake_threshold": 0.5,
     "user_name": os.environ.get("KAIRA_USER_NAME", ""),
+    "briefing_enabled": True,
+    "briefing_time": "07:30",
+    "briefing_days": [0, 1, 2, 3, 4, 5, 6],  # Monday = 0
 }
+
+
+def _hhmm(v) -> str | None:
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", str(v).strip())
+    return f"{int(m.group(1)):02d}:{m.group(2)}" if m else None
+
+
+def _weekdays(v) -> list[int] | None:
+    if not isinstance(v, list):
+        return None
+    return sorted({int(d) for d in v if 0 <= int(d) <= 6})
 
 _TYPES = {
     "mode": lambda v: v if v in ("wake", "handsfree", "ptt") else None,
@@ -45,6 +60,9 @@ _TYPES = {
     "model": lambda v: v if v in ("haiku", "sonnet", "opus") else None,
     "wake_threshold": lambda v: min(max(float(v), 0.2), 0.95),
     "user_name": lambda v: str(v).strip()[:40],
+    "briefing_enabled": bool,
+    "briefing_time": _hhmm,
+    "briefing_days": _weekdays,
 }
 
 _lock = threading.Lock()

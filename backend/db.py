@@ -1,5 +1,6 @@
 """SQLite storage: conversation history, reminders, long-term memory facts and settings."""
 
+import datetime as dt
 import difflib
 import json
 import re
@@ -7,6 +8,8 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+
+import recurrence
 
 FACT_CATEGORIES = ("identity", "work", "preferences", "people", "routines", "other")
 
@@ -42,6 +45,10 @@ class DB:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(reminders)")}
             if "notified" not in cols:  # added with reminder alerts
                 self._conn.execute("ALTER TABLE reminders ADD COLUMN notified INTEGER NOT NULL DEFAULT 0")
+            if "repeat" not in cols:  # added with repeating reminders
+                # repeat: rule from recurrence.py. scheduled: this occurrence's planned time; a snooze only moves `due`.
+                self._conn.execute("ALTER TABLE reminders ADD COLUMN repeat TEXT")
+                self._conn.execute("ALTER TABLE reminders ADD COLUMN scheduled TEXT")
             self._conn.commit()
 
     def _exec(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
@@ -75,16 +82,68 @@ class DB:
         self._exec("DELETE FROM messages")
 
     # ---------- reminders ----------
-    def add_reminder(self, text: str, due: str | None) -> int:
-        cur = self._exec("INSERT INTO reminders (created, text, due) VALUES (?, ?, ?)", (time.time(), text, due))
+    def add_reminder(self, text: str, due: str | None, repeat: str | None = None) -> int:
+        if repeat and not due:
+            raise ValueError("a repeating reminder needs a time")
+        cur = self._exec("INSERT INTO reminders (created, text, due, repeat, scheduled) VALUES (?, ?, ?, ?, ?)",
+                         (time.time(), text, due, repeat, due))
         return int(cur.lastrowid)
+
+    def get_reminder(self, rid: int) -> dict | None:
+        rows = self._rows("SELECT id, text, due, done, notified, repeat, scheduled FROM reminders WHERE id = ?", (rid,))
+        return rows[0] if rows else None
 
     def list_reminders(self, include_done: bool = False) -> list[dict]:
         where = "" if include_done else "WHERE done = 0"
-        return self._rows(f"SELECT id, text, due, done FROM reminders {where} ORDER BY COALESCE(due, '9999'), id")
+        rows = self._rows(
+            f"SELECT id, text, due, done, repeat FROM reminders {where} ORDER BY COALESCE(due, '9999'), id")
+        for r in rows:
+            r["repeat_label"] = recurrence.describe(r["repeat"])
+        return rows
 
-    def complete_reminder(self, rid: int) -> bool:
+    def advance_reminder(self, rid: int, now: dt.datetime | None = None, skip_upcoming: bool = False) -> str | None:
+        """Move a repeating reminder to its next occurrence. Returns the new due time.
+        `scheduled` is the series' planned time; `due` differs from it only while a snooze is pending.
+        If the occurrence was already advanced (a snooze just fired), this only cancels the snooze,
+        unless `skip_upcoming` (the user ticked it off early), which skips that upcoming occurrence too."""
+        r = self.get_reminder(rid)
+        if not r or not r["repeat"] or r["done"]:
+            return None
+        now = now or dt.datetime.now()
+        scheduled = dt.datetime.fromisoformat(r["scheduled"] or r["due"])
+        if scheduled > now and not skip_upcoming:
+            nxt = scheduled
+        else:
+            nxt = recurrence.next_after(r["repeat"], scheduled, now)
+        due = nxt.isoformat(timespec="minutes")
+        self._exec("UPDATE reminders SET due = ?, scheduled = ?, notified = 0 WHERE id = ?", (due, due, rid))
+        return due
+
+    def complete_reminder(self, rid: int, occurrence: str | None = None) -> bool:
+        """Done. For a repeating reminder this finishes only the current occurrence; use stop_reminder to end it.
+        `occurrence` is the due time an alert banner showed: if the series already moved past it, Done only
+        cancels a pending snooze instead of skipping the next one."""
+        r = self.get_reminder(rid)
+        if not r or r["done"]:
+            return False
+        if r["repeat"]:
+            already_moved_on = occurrence is not None and occurrence < (r["scheduled"] or r["due"])
+            # due == scheduled means no snooze is pending, so "done" covers this (possibly upcoming) occurrence.
+            skip = not already_moved_on and r["due"] == r["scheduled"]
+            return self.advance_reminder(rid, skip_upcoming=skip) is not None
         return self._exec("UPDATE reminders SET done = 1 WHERE id = ? AND done = 0", (rid,)).rowcount > 0
+
+    def stop_reminder(self, rid: int) -> bool:
+        """End a reminder for good, repeating or not."""
+        return self._exec("UPDATE reminders SET done = 1 WHERE id = ? AND done = 0", (rid,)).rowcount > 0
+
+    def alert_delivered(self, rid: int) -> None:
+        """The dashboard showed the alert: a one-off is finished alerting, a repeating one moves on."""
+        r = self.get_reminder(rid)
+        if r and r["repeat"]:
+            self.advance_reminder(rid)
+        else:
+            self.mark_notified(rid)
 
     def due_reminders(self, now_iso: str) -> list[dict]:
         """Open reminders whose due time has passed and whose alert hasn't been confirmed yet."""

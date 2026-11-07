@@ -7,6 +7,8 @@ from typing import Any, Awaitable, Callable
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+import briefing
+import recurrence
 import system_stats
 import weather
 from config import get_settings
@@ -62,6 +64,15 @@ def build_tools(db: DB, on_change: Callable[[str], Awaitable[None]], turn: TurnS
         except Exception as e:  # network or lookup failure, tell Claude in words
             return _err(str(e))
 
+    @tool(
+        "get_briefing",
+        "Everything for a daily briefing in one call: today's weather, today's reminders with times, overdue "
+        "reminders and open to-dos. Use it when the user says good morning or asks what's on today.",
+        {},
+    )
+    async def get_briefing(_args):
+        return _text(await briefing.gather(db, get_settings()["city"]))
+
     @tool("system_status", "CPU, memory, disk and uptime of the machine Kaira runs on (the Docker VM).", {})
     async def system_status(_args):
         return _text(system_stats.snapshot())
@@ -71,10 +82,16 @@ def build_tools(db: DB, on_change: Callable[[str], Awaitable[None]], turn: TurnS
         "add_reminder",
         "Save a reminder, alarm or to-do. With 'due' (ISO 8601 local time like 2026-11-07T09:00), Kaira chimes and "
         "says it out loud at that time while the dashboard is open. Without 'due' it's just a to-do item. "
-        "For 'in N minutes', add N minutes to the current time.",
+        "For 'in N minutes', add N minutes to the current time. For repeating reminders set 'repeat' and set 'due' "
+        "to the FIRST occurrence: daily, weekdays, weekends, weekly:mon,thu (chosen weekdays) or monthly "
+        "(same day each month as 'due'; the 31st falls back to the month's last day).",
         {
             "type": "object",
-            "properties": {"text": {"type": "string"}, "due": {"type": "string"}},
+            "properties": {
+                "text": {"type": "string"},
+                "due": {"type": "string"},
+                "repeat": {"type": "string", "description": "daily | weekdays | weekends | weekly:mon,thu | monthly"},
+            },
             "required": ["text"],
         },
     )
@@ -88,23 +105,44 @@ def build_tools(db: DB, on_change: Callable[[str], Awaitable[None]], turn: TurnS
                 due = dt.datetime.fromisoformat(due).isoformat(timespec="minutes")
             except ValueError:
                 return _err("due must be ISO 8601, for example 2026-11-07T09:00")
-        rid = db.add_reminder(text, due)
+        try:
+            repeat = recurrence.normalize(args.get("repeat"), dt.datetime.fromisoformat(due or "2000-01-01"))
+        except ValueError as e:
+            return _err(f"{e}. Use daily, weekdays, weekends, weekly:mon,thu or monthly.")
+        if repeat and not due:
+            return _err("A repeating reminder needs a time: set 'due' to the first occurrence.")
+        rid = db.add_reminder(text, due, repeat)
         await on_change("reminders")
-        return _text({"id": rid, "text": text, "due": due})
+        return _text({"id": rid, "text": text, "due": due, "repeat": recurrence.describe(repeat)})
 
-    @tool("list_reminders", "List the user's open reminders.", {})
+    @tool("list_reminders", "List the user's open reminders, including repeating ones and their next time.", {})
     async def list_reminders(_args):
         return _text(db.list_reminders())
 
     @tool(
         "complete_reminder",
-        "Mark a reminder as done by its id (get ids from list_reminders).",
+        "Mark a reminder as done by its id (get ids from list_reminders). For a repeating reminder this only "
+        "finishes the current occurrence and moves it to the next time; use stop_reminder to end it for good.",
         {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
     )
     async def complete_reminder(args):
-        ok = db.complete_reminder(int(args["id"]))
+        rid = int(args["id"])
+        ok = db.complete_reminder(rid)
         await on_change("reminders")
-        return _text("Done." if ok else "No open reminder with that id.")
+        if not ok:
+            return _text("No open reminder with that id.")
+        r = db.get_reminder(rid)
+        return _text(f"Done. Next time: {r['due']}." if r and r["repeat"] else "Done.")
+
+    @tool(
+        "stop_reminder",
+        "End a reminder for good, including all future occurrences of a repeating one.",
+        {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+    )
+    async def stop_reminder(args):
+        ok = db.stop_reminder(int(args["id"]))
+        await on_change("reminders")
+        return _text("Stopped." if ok else "No open reminder with that id.")
 
     # ---------- long-term memory ----------
     @tool(
@@ -179,15 +217,17 @@ def build_tools(db: DB, on_change: Callable[[str], Awaitable[None]], turn: TurnS
     async def recall(args):
         return _text(db.search_facts(str(args.get("query", ""))))
 
-    all_tools = [get_weather, system_status, add_reminder, list_reminders, complete_reminder,
+    all_tools = [get_weather, get_briefing, system_status, add_reminder, list_reminders, complete_reminder, stop_reminder,
                  remember, update_memory, forget, recall]
     server = create_sdk_mcp_server(name=SERVER, version="1.1.0", tools=all_tools)
     labels = {
         "get_weather": "Checking the weather",
+        "get_briefing": "Preparing your briefing",
         "system_status": "Reading system stats",
         "add_reminder": "Saving a reminder",
         "list_reminders": "Looking at reminders",
         "complete_reminder": "Updating reminders",
+        "stop_reminder": "Stopping a reminder",
         "remember": "Saving to memory",
         "update_memory": "Updating memory",
         "forget": "Forgetting",

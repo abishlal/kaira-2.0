@@ -55,8 +55,17 @@ The login is stored in the `claude-config` Docker volume, so it survives restart
   If the tab is in the background, you also get a system notification (the browser asks once).
   A reminder only counts as delivered once the dashboard confirms it; otherwise the banner is resent every minute.
   Times are to the minute, so "in 30 seconds" fires within about a minute.
+- **Repeating reminders:** "every day at 9 pm", "weekdays at 10", "every Monday and Thursday at 8",
+  "on the 1st of every month". The list shows ↻ with the pattern and the next time. ✓ finishes just this
+  occurrence (snoozing never shifts the series), the bin or "stop reminding me about…" ends it.
+  If Kaira was off for days, it skips to the next time instead of replaying the missed ones.
+- **Morning briefing:** weather, today's reminders and anything overdue, spoken at 07:30 by default.
+  Change the time and days, or turn it off, in Settings, where **Play now** also tries it out. If no dashboard
+  is open at that time, it plays when you open one later that morning (until noon), at most once a day.
+  Say "good morning" or "what's on today?" for the same thing any time.
 
-Try saying: "What's the weather tomorrow?", "Remind me to call Mom at 7 pm", "Remember that I prefer Celsius",
+Try saying: "What's the weather tomorrow?", "Remind me to call Mom at 7 pm", "Remind me to take my tablets every
+day at 9 pm", "Good morning", "Remember that I prefer Celsius",
 "How busy is the system?", "Search the web for today's cricket score".
 
 ## Customizing
