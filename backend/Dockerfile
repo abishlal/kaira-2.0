@@ -20,7 +20,7 @@ WORKDIR /app
 COPY backend/requirements.txt .
 # openwakeword pins tflite-runtime on Linux; we use its ONNX models, so install it without deps.
 RUN pip install -r requirements.txt && pip install --no-deps openwakeword==0.6.0
-# Wake-word models, downloaded on the host first (see models/Dockerfile).
+# Wake-word models, downloaded on the host first (GitHub release downloads can fail inside Docker).
 COPY backend/wakeword/ /usr/local/lib/python3.12/site-packages/openwakeword/resources/models/
 
 # The Agent SDK ships the Claude Code CLI; expose it as `claude` for logging in.

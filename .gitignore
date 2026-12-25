@@ -10,5 +10,4 @@ data/
 workspace/memory.md*
 
 # model files downloaded on the host for the Docker build
-models/kokoro/
 backend/wakeword/

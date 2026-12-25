@@ -6,9 +6,11 @@ services:
       context: ./models
       args:
         WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
+        TTS_VOICE: ${TTS_VOICE:-en_US-ryan-medium}
     image: kaira-models
     environment:
       CPU_THREADS: ${CPU_THREADS:-6}
+      STT_HINT: ${STT_HINT:-}
       HF_HUB_OFFLINE: "1"
     restart: unless-stopped
 
