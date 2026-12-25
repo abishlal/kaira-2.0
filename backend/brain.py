@@ -34,6 +34,7 @@ BUILTIN_TOOLS = ["WebSearch", "WebFetch"]
 BLOCKED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep", "Task", "Agent"]
 RECENT_EXCHANGES = 10      # messages pairs carried into a new session after a restart
 RECENT_CHARS = 300         # per message
+WARM_UP = "(Automatic warm-up, not the user. Reply with only: ready)"
 
 
 def has_login() -> bool:
@@ -47,6 +48,7 @@ class Brain:
     turn_timeout = 120.0     # whole reply
     connect_timeout = 30.0
     lock_timeout = 10.0      # waiting for the previous reply to wind down
+    warm_up_timeout = 5.0    # normally takes 2 to 3 s
 
     def __init__(self, toolset: Toolset, db: DB, turn: TurnState,
                  client_factory: Callable[..., ClaudeSDKClient] = ClaudeSDKClient,
@@ -60,6 +62,8 @@ class Brain:
         self._client: ClaudeSDKClient | None = None
         self._lock = asyncio.Lock()
         self._pump_task: asyncio.Task | None = None
+        self._warm_task: asyncio.Task | None = None
+        self._asked = False  # has this session answered anything yet?
         self.ready = False
         self.error: str | None = None
         self.model = get_settings()["model"]
@@ -118,6 +122,7 @@ class Brain:
             client = self._client_factory(self._options(include_recent))
             await asyncio.wait_for(client.connect(), self.connect_timeout)
             self._client, self.ready, self.error = client, True, None
+            self._asked = False
             log.info("Claude session ready (model=%s, recent_context=%s)", self.model, include_recent)
         except Exception as e:
             self._client, self.ready = None, False
@@ -135,12 +140,30 @@ class Brain:
     async def start(self) -> None:
         async with self._lock:
             await self._connect(include_recent=True)
+        self._warm_task = asyncio.create_task(self._warm_up())
+
+    async def _warm_up(self) -> None:
+        """The first answer of a new session takes about 2 s longer, so get it out of the way before the user asks."""
+        async with self._lock:
+            if not self._client or self._asked:
+                return
+            self._asked = True
+            try:
+                async with asyncio.timeout(self.warm_up_timeout):
+                    await self._client.query(WARM_UP)
+                    async for msg in self._client.receive_response():
+                        self._handle(msg, asyncio.Queue(), False)  # only for its login check; the text is dropped
+            except Exception as e:
+                log.warning("warm-up failed, reconnecting: %s", e or type(e).__name__)
+                await self._disconnect()  # its late reply must not be mistaken for the next answer
+                await self._connect(include_recent=True)
 
     async def reset(self) -> None:
         """New chat: fresh session, no carried-over context (reloads persona and memory)."""
         async with self._lock:
             await self._disconnect()
             await self._connect(include_recent=False)
+        self._warm_task = asyncio.create_task(self._warm_up())
 
     async def set_model(self, model: str) -> None:
         if model == self.model:
@@ -178,6 +201,9 @@ class Brain:
     # ---------- asking ----------
     async def ask(self, text: str) -> AsyncIterator[dict]:
         """Yields {"type": "text"|"tool"|"done"|"error", ...}. Stop iterating any time; call interrupt() first."""
+        if self._warm_task and not self._warm_task.done():
+            # A stuck warm-up replaces the session, which can take longer than lock_timeout. It always ends by itself.
+            await asyncio.wait({self._warm_task}, timeout=self.warm_up_timeout + self.connect_timeout)
         try:
             await asyncio.wait_for(self._lock.acquire(), self.lock_timeout)
         except TimeoutError:
@@ -192,6 +218,7 @@ class Brain:
                 yield {"type": "error", "message": self.error or "Claude is not available."}
                 return
             self._turn.reset()
+            self._asked = True
             now = dt.datetime.now().strftime("%A %d %B %Y, %I:%M %p")
             await asyncio.wait_for(self._client.query(f"[{now}] {text}"), 15)
         except Exception as e:

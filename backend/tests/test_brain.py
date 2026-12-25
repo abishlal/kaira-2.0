@@ -175,6 +175,62 @@ def test_instructions_include_memory_and_recent_context(db, recorder):
     assert "What's the weather?" not in fresh
 
 
+def test_new_session_is_warmed_up_before_the_first_question(db, recorder):
+    brain, clients, _ = make_brain(db, recorder, [[delta("ready"), result()]])
+
+    async def run():
+        await brain.start()
+        await brain._warm_task
+        return await collect(brain, "hi")
+
+    events = asyncio.run(run())
+    assert [p.endswith("hi") for p in clients[0].prompts] == [False, True]
+    assert events[-1]["type"] == "done"
+
+
+def test_warm_up_is_skipped_once_the_user_has_asked(db, recorder):
+    brain, clients, _ = make_brain(db, recorder, [[delta("Hello."), result()]])
+
+    async def run():
+        await collect(brain, "hi")
+        await brain._pump_task
+        await brain._warm_up()
+
+    asyncio.run(run())
+    assert len(clients[0].prompts) == 1
+
+
+def test_stuck_warm_up_gets_a_fresh_session(db, recorder):
+    brain, clients, _ = make_brain(db, recorder, [[HANG], [delta("Hello."), result()]], warm_up_timeout=0.05)
+
+    async def run():
+        await brain.start()
+        await brain._warm_task
+        return await collect(brain, "hi")
+
+    events = asyncio.run(run())
+    assert clients[0].disconnected and len(clients) == 2
+    assert "".join(e["text"] for e in events if e["type"] == "text") == "Hello."
+
+
+def test_question_waits_for_a_stuck_warm_up_to_be_replaced(db, recorder):
+    brain, clients, _ = make_brain(db, recorder, [[HANG], [delta("Hello."), result()]],
+                                   warm_up_timeout=0.1, lock_timeout=0.05)
+
+    async def slow_disconnect():
+        await asyncio.sleep(0.1)
+
+    async def run():
+        await brain.start()
+        clients[0].disconnect = slow_disconnect
+        await asyncio.sleep(0.02)  # the warm-up is running
+        return await collect(brain, "hi")
+
+    events = asyncio.run(run())
+    assert [e["text"] for e in events if e["type"] == "text"] == ["Hello."]
+    assert not [e for e in events if e["type"] == "error"]
+
+
 def test_no_login_reports_error_without_starting(db, recorder):
     turn = TurnState()
     brain = Brain(build_tools(db, recorder, turn), db, turn, client_factory=lambda o: FakeClient([]),

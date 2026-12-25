@@ -141,6 +141,7 @@ export function useKaira() {
   }, []);
 
   useEffect(() => {
+    player.current.onStarted = () => send({ type: "playback_started" }); // for the backend's timing log
     player.current.onDrained = () => send({ type: "playback_done" });
   }, [send]);
 

@@ -1,14 +1,39 @@
 """Client for the models container, plus text helpers for speech."""
 
+import asyncio
 import re
+import time
 
 import httpx
 import numpy as np
 
 
+KEEP_WARM_S = 60   # while someone may talk to Kaira, don't let the speech models sit idle longer than this
+
+
 class SpeechClient:
     def __init__(self, base_url: str):
         self._http = httpx.AsyncClient(base_url=base_url, timeout=httpx.Timeout(60, connect=5))
+        self._last_used = float("-inf")
+        self._warm_task: asyncio.Task | None = None
+
+    def _idle(self) -> bool:
+        return time.monotonic() - self._last_used >= KEEP_WARM_S
+
+    def warm_soon(self) -> None:
+        """Like warm(), but without waiting for it."""
+        if self._idle():
+            self._warm_task = asyncio.create_task(self.warm())
+
+    async def warm(self) -> None:
+        """Run the models once if they haven't been used for a while: after sitting idle they start very slowly."""
+        if not self._idle():
+            return
+        self._last_used = time.monotonic()
+        try:
+            await self._http.post("/warm")
+        except httpx.HTTPError:
+            pass  # only an optimisation; a real problem shows up on the next request
 
     async def health(self) -> bool:
         try:
@@ -25,6 +50,7 @@ class SpeechClient:
             return []
 
     async def stt(self, pcm: np.ndarray) -> tuple[str, int]:
+        self._last_used = time.monotonic()
         r = await self._http.post(
             "/stt", content=pcm.astype(np.int16).tobytes(), headers={"content-type": "application/octet-stream"}
         )
@@ -33,6 +59,7 @@ class SpeechClient:
         return data["text"], data["ms"]
 
     async def tts(self, text: str, voice: str, speed: float) -> bytes:
+        self._last_used = time.monotonic()
         r = await self._http.post("/tts", json={"text": text, "voice": voice, "speed": speed})
         r.raise_for_status()
         return r.content
@@ -53,6 +80,23 @@ def clean_for_speech(text: str) -> str:
     text = _EMOJI.sub("", text)
     text = text.replace("°C", " degrees").replace("°F", " degrees Fahrenheit").replace("°", " degrees")
     return re.sub(r"\s+", " ", text).strip()
+
+
+# Nobody ends a request on these, so the user is probably still thinking about the next word.
+_UNFINISHED = {
+    "a", "an", "the", "and", "or", "but", "so", "because", "if", "that", "to", "of", "for", "with", "from", "in", "on",
+    "at", "by", "my", "your", "is", "are", "um", "uh",
+}
+
+
+def sounds_finished(text: str) -> bool:
+    """True if a transcript reads like a complete sentence, so there's no need to wait for more silence."""
+    text = text.strip()
+    if not text.endswith((".", "?", "!")) or text.endswith("..."):
+        return False
+    words = re.findall(r"[\w']+", text.lower())
+    # One word may just be the end of the wake word, before the actual question.
+    return len(words) >= 2 and words[-1] not in _UNFINISHED
 
 
 class SentenceSplitter:

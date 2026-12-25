@@ -2,12 +2,15 @@
 
 POST /stt  body: raw PCM16 mono 16 kHz          -> {"text": str, "ms": int}
 POST /tts  json: {"text", "voice", "speed"}     -> raw PCM16 mono 24 kHz (header X-Sample-Rate)
+POST /warm                                       -> runs both models once, so the next request is fast
 GET  /voices                                     -> {"voices": [...]}
 GET  /health
 """
 
+import asyncio
 import math
 import os
+import re
 import threading
 import time
 
@@ -26,7 +29,24 @@ STT_HINT = os.environ.get("STT_HINT", "")
 TTS_VOICE = os.environ.get("TTS_VOICE", "en_US-ryan-medium")
 OUT_RATE = 24000  # what the backend and dashboard play
 
-whisper = WhisperModel(
+# Whisper's encoder always works on a 30 s window, so a 2 s question costs as much as a 30 s one. Encoding only the
+# part that holds speech is about 5x faster. With too little room after the speech it starts repeating itself, hence
+# the margin, the minimum and the retry in _whisper_text. Sizes are in 10 ms frames.
+FULL_WINDOW = 3000
+RETRY_WINDOW = 1500
+MIN_WINDOW = 800
+WINDOW_MARGIN = 200
+TEMPERATURES = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]  # Whisper's own list: it moves on to the next one when it gets stuck
+
+
+class ShortWindowWhisper(WhisperModel):
+    window = FULL_WINDOW  # set before each transcribe call, under stt_lock
+
+    def encode(self, features: np.ndarray):
+        return super().encode(np.ascontiguousarray(features[..., : self.window]))
+
+
+whisper = ShortWindowWhisper(
     WHISPER_MODEL,
     device="cpu",
     compute_type="int8",
@@ -35,7 +55,7 @@ whisper = WhisperModel(
 )
 piper = PiperVoice.load(f"{MODEL_DIR}/piper/{TTS_VOICE}.onnx")
 
-stt_lock = threading.Lock()
+stt_lock = asyncio.Lock()
 tts_lock = threading.Lock()
 
 # Whisper invents these on silence or noise.
@@ -45,18 +65,53 @@ HALLUCINATIONS = {
 }
 
 
+def _repeats_itself(text: str) -> bool:
+    """True if the text ends in the same words twice ("yes yes", "what time is it? what time is it?")."""
+    words = re.findall(r"[\w']+", text.lower())
+    n = len(words)
+    for size in range(1, n // 2 + 1):
+        if words[n - size:] != words[n - 2 * size: n - size]:
+            continue
+        # One or two repeated words inside a longer sentence can be real speech ("it was very very").
+        if size >= 3 or n == 2 * size or words[n - 3 * size: n - 2 * size] == words[n - size:]:
+            return True
+    return False
+
+
 def _whisper_text(audio: np.ndarray, vad: bool) -> str:
-    segments, _ = whisper.transcribe(
-        audio,
-        language="en",
-        beam_size=1,
-        vad_filter=vad,
-        vad_parameters={"threshold": 0.35, "min_speech_duration_ms": 150} if vad else None,
-        condition_on_previous_text=False,
-        initial_prompt=STT_HINT or None,
-        without_timestamps=True,
-    )
-    return " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
+    seconds = len(audio) / 16000
+    needed = max(MIN_WINDOW, int(seconds * 100) + WINDOW_MARGIN)
+    if needed < RETRY_WINDOW:
+        windows = [needed, RETRY_WINDOW]
+    elif needed < FULL_WINDOW:
+        windows = [needed, FULL_WINDOW]
+    else:
+        windows = [FULL_WINDOW]
+    limit = min(200, 20 + int(seconds * 12))
+    text = ""
+    for window in windows:
+        last = window == windows[-1]
+        whisper.window = window
+        segments, _ = whisper.transcribe(
+            audio,
+            language="en",
+            beam_size=1,
+            # The first try is kept short and quick; the last one has all of Whisper's own means against repeating.
+            temperature=TEMPERATURES if last else 0.0,
+            max_new_tokens=None if last else limit,
+            vad_filter=vad,
+            vad_parameters={"threshold": 0.35, "min_speech_duration_ms": 150} if vad else None,
+            condition_on_previous_text=False,
+            initial_prompt=STT_HINT or None,
+            without_timestamps=True,
+        )
+        segments = list(segments)
+        text = " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
+        # Text that was cut off is incomplete or a repetition. CTranslate2 stops at about half of max_new_tokens.
+        cut_off = any(len(s.tokens) >= limit // 2 for s in segments)
+        if not cut_off and not _repeats_itself(text):
+            break
+    return text
 
 
 def _transcribe(pcm: bytes) -> dict:
@@ -66,11 +121,10 @@ def _transcribe(pcm: bytes) -> dict:
     peak = float(np.abs(audio).max())
     if 0.002 < peak < 0.5:
         audio = audio * min(12.0, 0.7 / peak)
-    with stt_lock:
-        text = _whisper_text(audio, vad=True)
-        # The backend already judged this to be speech, so if the filter removed everything, try once without it.
-        if not text and float(np.sqrt(np.mean(audio**2))) > 0.01:
-            text = _whisper_text(audio, vad=False)
+    text = _whisper_text(audio, vad=True)
+    # The backend already judged this to be speech, so if the filter removed everything, try once without it.
+    if not text and float(np.sqrt(np.mean(audio**2))) > 0.01:
+        text = _whisper_text(audio, vad=False)
     if text.lower() in HALLUCINATIONS:
         text = ""
     return {"text": text, "ms": int((time.perf_counter() - t0) * 1000)}
@@ -90,9 +144,19 @@ def _synthesize(text: str, speed: float) -> bytes:
     return (samples * 32767).astype(np.int16).tobytes()
 
 
-# Warm up both models so the first real request is fast.
-_transcribe(np.zeros(16000, dtype=np.int16).tobytes())
-_synthesize("Ready.", 1.0)
+# Run everything once. After sitting idle the first real request would otherwise take several times longer.
+def _warm_up_stt() -> None:
+    silence = np.zeros(16000, dtype=np.float32)
+    _whisper_text(silence, vad=True)   # the voice filter; it drops the silence, so Whisper itself doesn't run here
+    _whisper_text(silence, vad=False)  # Whisper
+
+
+def _warm_up_tts() -> None:
+    _synthesize("Ready when you are.", 1.0)
+
+
+_warm_up_stt()
+_warm_up_tts()
 
 app = FastAPI(title="kaira-models")
 
@@ -118,7 +182,18 @@ async def stt(request: Request):
     body = await request.body()
     if len(body) < 3200:  # under 0.1 s
         return {"text": "", "ms": 0}
-    return await run_in_threadpool(_transcribe, body)
+    async with stt_lock:
+        if await request.is_disconnected():  # the user kept talking, so the backend dropped this one while it queued
+            return {"text": "", "ms": 0}
+        return await run_in_threadpool(_transcribe, body)
+
+
+@app.post("/warm")
+async def warm():
+    async with stt_lock:
+        await run_in_threadpool(_warm_up_stt)
+    await run_in_threadpool(_warm_up_tts)  # without the lock, so a question asked meanwhile needn't wait for the voice
+    return {"ok": True}
 
 
 @app.post("/tts")

@@ -33,13 +33,25 @@ export class Mic {
   }
 }
 
+// Speech arrives in 0.2 s pieces. On a mobile connection they can be uneven, so playback starts with some in reserve.
+const RESERVE = 0.25; // seconds of speech to collect before starting
+const RESERVE_AFTER_GAP = 0.6; // the same, once this connection has been too slow
+const MAX_HOLD_MS = 1000; // start with less if nothing more arrives
+
 export class Player {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private sources = new Set<AudioBufferSourceNode>();
   private nextTime = 0;
   private ended = true;
+  private started = false; // has any of this reply been played?
+  private held: AudioBuffer[] = []; // pieces waiting for the reserve to fill
+  private holdTimer = 0;
+  private reserve = RESERVE;
+  private longest = 0; // samples in a full piece
+  private midSentence = false; // was the last piece a full one, so more of that sentence is on its way?
   private data = new Float32Array(1024);
+  onStarted: () => void = () => {};
   onDrained: () => void = () => {};
 
   constructor(private rate = 24000) {}
@@ -47,7 +59,8 @@ export class Player {
   /** Must run inside a user gesture once (browser autoplay rules). */
   unlock(): void {
     if (!this.ctx) {
-      this.ctx = new AudioContext();
+      // Same rate as the speech, so the pieces of a sentence join up without clicks.
+      this.ctx = new AudioContext({ sampleRate: this.rate, latencyHint: "interactive" });
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 1024;
       this.analyser.connect(this.ctx.destination);
@@ -63,18 +76,39 @@ export class Player {
     const buf = ctx.createBuffer(1, ints.length, this.rate);
     const ch = buf.getChannelData(0);
     for (let i = 0; i < ints.length; i++) ch[i] = ints[i] / 32768;
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(this.analyser!);
-    const start = Math.max(ctx.currentTime + 0.04, this.nextTime);
-    src.start(start);
-    this.nextTime = start + buf.duration;
+    const ranDry = this.nextTime < ctx.currentTime + 0.01;
+    if (ranDry && this.midSentence && !this.held.length) this.reserve = RESERVE_AFTER_GAP;
     this.ended = false;
-    this.sources.add(src);
-    src.onended = () => {
-      this.sources.delete(src);
-      this.checkDrained();
-    };
+    // Only the last piece of a sentence is shorter than the others.
+    this.longest = Math.max(this.longest, ints.length);
+    this.midSentence = ints.length === this.longest;
+    this.held.push(buf);
+    const seconds = this.held.reduce((sum, b) => sum + b.duration, 0);
+    if (!ranDry || !this.midSentence || seconds >= this.reserve) this.playHeld();
+    else if (!this.holdTimer) this.holdTimer = window.setTimeout(() => this.playHeld(), MAX_HOLD_MS);
+  }
+
+  private playHeld(): void {
+    clearTimeout(this.holdTimer);
+    this.holdTimer = 0;
+    const ctx = this.ctx!;
+    for (const buf of this.held.splice(0)) {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.analyser!);
+      const from = this.nextTime < ctx.currentTime + 0.01 ? ctx.currentTime + 0.04 : this.nextTime;
+      // Rounded to whole samples so consecutive pieces line up exactly.
+      const start = Math.ceil(from * this.rate - 0.001) / this.rate;
+      src.start(start);
+      this.nextTime = start + buf.duration;
+      this.sources.add(src);
+      src.onended = () => {
+        this.sources.delete(src);
+        this.checkDrained();
+      };
+      if (!this.started) this.onStarted();
+      this.started = true;
+    }
   }
 
   /** Two-note chime before a reminder; pushes queued speech back so they don't overlap. */
@@ -100,7 +134,9 @@ export class Player {
 
   /** Backend finished sending this reply. */
   markEnd(): void {
+    this.playHeld();
     this.ended = true;
+    this.started = this.midSentence = false;
     this.checkDrained();
   }
 
@@ -114,8 +150,12 @@ export class Player {
       }
     }
     this.sources.clear();
+    clearTimeout(this.holdTimer);
+    this.holdTimer = 0;
+    this.held = [];
     this.nextTime = 0;
     this.ended = true;
+    this.started = this.midSentence = false;
   }
 
   get playing(): boolean {

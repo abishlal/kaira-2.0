@@ -57,6 +57,12 @@ class Hub:
             if self.sessions:
                 await self.broadcast({"type": "widget", "name": "system", "data": system_stats.snapshot()})
 
+    async def loop_keep_warm(self) -> None:
+        while True:
+            await asyncio.sleep(3)
+            if self.sessions and all(s.state == "idle" for s in self.sessions):
+                await self.ctx.speech.warm()
+
     async def loop_weather(self) -> None:
         while True:
             await asyncio.sleep(900)
@@ -215,6 +221,7 @@ async def lifespan(_app: FastAPI):
     tasks = [
         asyncio.create_task(ctx.brain.start()),
         asyncio.create_task(ctx.hub.loop_system()),
+        asyncio.create_task(ctx.hub.loop_keep_warm()),
         asyncio.create_task(ctx.hub.loop_weather()),
         asyncio.create_task(ctx.hub.loop_reminders()),
         asyncio.create_task(ctx.hub.loop_backups()),
@@ -336,6 +343,7 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close(code=1008)  # policy violation; before accept this is an HTTP 403
         return
     await ws.accept()
+    ctx.speech.warm_soon()  # right away: the first question may come before the dashboard has finished loading
     session = Session(ws, ctx)
     try:
         await session.send({

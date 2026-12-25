@@ -1,4 +1,6 @@
-from speech import SentenceSplitter, clean_for_speech
+import asyncio
+
+from speech import KEEP_WARM_S, SentenceSplitter, SpeechClient, clean_for_speech, sounds_finished
 
 
 def split(chunks):
@@ -36,6 +38,30 @@ def test_clean_for_speech_strips_markdown_links_and_units():
     assert clean_for_speech("**Sure**, see [docs](http://x.y) - it's 28°C") == "Sure, see docs - it's 28 degrees"
     assert clean_for_speech("- item one\n- item two") == "item one item two"
     assert clean_for_speech("visit https://example.com now") == "visit a link now"
+
+
+def test_sounds_finished():
+    assert sounds_finished("What's the weather like today?")
+    assert sounds_finished("Turn it off.")
+    for text in ("", "Remind me to.", "I want tea and...", "remember that my name is", "Jarvis."):
+        assert not sounds_finished(text), text
+
+
+def test_models_are_only_warmed_up_after_sitting_idle():
+    async def run():
+        speech, posts = SpeechClient("http://127.0.0.1:9"), []
+
+        async def post(path, **_):
+            posts.append(path)
+        speech._http.post = post
+        for _ in range(2):
+            speech.warm_soon()
+            await asyncio.sleep(0)
+        assert posts == ["/warm"]
+        speech._last_used -= KEEP_WARM_S
+        await speech.warm()
+        assert posts == ["/warm"] * 2
+    asyncio.run(run())
 
 
 def test_voice_saved_by_an_older_version_is_replaced(db):
