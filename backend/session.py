@@ -17,7 +17,7 @@ from fastapi import WebSocket
 import briefing
 from config import get_settings
 from listening import FRAME, VoiceActivity, WakeWord
-from speech import SentenceSplitter, clean_for_speech
+from speech import SentenceSplitter, clean_for_speech, sounds_finished
 
 if TYPE_CHECKING:
     from main import Context
@@ -26,7 +26,9 @@ log = logging.getLogger("kaira.session")
 _SESSION_IDS = itertools.count(1)
 
 FRAME_S = FRAME / 16000           # 0.08 s
-END_SILENCE = 9                   # 0.72 s of silence ends a turn
+EARLY_STT = 2                     # 0.16 s of silence: start transcribing already, in case the user is done
+QUICK_END = 6                     # 0.48 s of silence ends a turn if the transcript is in and sounds finished
+END_SILENCE = 9                   # 0.72 s of silence ends a turn regardless
 START_SPEECH = 2                  # frames of speech to start listening in hands-free mode
 BARGE_FRAMES = 4                  # 0.32 s of confident speech interrupts Kaira
 NO_SPEECH_TIMEOUT = int(5 / FRAME_S)
@@ -35,6 +37,8 @@ PTT_MAX = int(60 / FRAME_S)
 FOLLOW_UP_S = 6.0                 # after a reply in wake mode, listen without the wake word
 PREROLL = 5                       # 0.4 s kept before speech starts
 TTS_RATE = 24000
+AUDIO_CHUNK = TTS_RATE * 2 // 5   # send speech in 0.2 s pieces, so a phone can start playing before all of it is there
+RESUME_MAX = 16000 * 20           # longest unanswered audio to keep when the user carries on talking
 
 
 class Session:
@@ -53,6 +57,9 @@ class Session:
         self._listen_frames = 0
         self._speech_run = 0
         self._follow_up_until = 0.0
+        self._early: asyncio.Task | None = None       # transcription started during a pause
+        self._unanswered: np.ndarray | None = None    # the question being worked on, until Kaira starts to answer
+        self._speech_end: float | None = None         # when the user stopped talking (for timing)
         self._task: asyncio.Task | None = None
         self._playback_done = asyncio.Event()
         self._turn = 0
@@ -87,6 +94,7 @@ class Session:
 
     async def _announce(self, text: str) -> None:
         s = get_settings()
+        self._speech_end = None
         try:
             pcm = await self.ctx.speech.tts(clean_for_speech(text), s["voice"], s["speed"])
         except Exception as e:
@@ -115,11 +123,13 @@ class Session:
     async def send_audio(self, pcm: bytes) -> None:
         if self.closed:
             return
-        async with self._send_lock:
-            try:
-                await self.ws.send_bytes(pcm)
-            except Exception:
-                self.closed = True
+        for i in range(0, len(pcm), AUDIO_CHUNK):
+            async with self._send_lock:
+                try:
+                    await self.ws.send_bytes(pcm[i:i + AUDIO_CHUNK])
+                except Exception:
+                    self.closed = True
+                    return
 
     async def set_state(self, state: str) -> None:
         if state != self.state:
@@ -149,6 +159,11 @@ class Session:
                 await self._finish_listening()
         elif kind == "cancel":
             await self.barge_in(listen=False)
+        elif kind == "playback_started":
+            if self._speech_end is not None:
+                ms = int((time.perf_counter() - self._speech_end) * 1000)
+                log.info("turn %s.%s heard %d ms after the user stopped talking", self.sid, self._turn, ms)
+                self._speech_end = None
         elif kind == "playback_done":
             self._playback_done.set()
         elif kind == "alert_ack":
@@ -178,21 +193,23 @@ class Session:
                 return
             if speech:
                 self._heard, self._silence = True, 0
+                self._drop_early_stt()  # not done yet, so that transcript is incomplete
             elif self._heard:
                 self._silence += 1
-            if self._heard and self._silence >= END_SILENCE or self._listen_frames >= MAX_UTTERANCE:
+                if self._silence == EARLY_STT:
+                    self._start_early_stt()
+            if self._turn_over() or self._listen_frames >= MAX_UTTERANCE:
                 await self._finish_listening()
             elif not self._heard and self._listen_frames >= NO_SPEECH_TIMEOUT:
                 await self._stop_listening()
             return
 
         if self.state in ("thinking", "speaking"):
+            self._preroll.append(frame)
             if s["barge_in"]:
                 self._speech_run = self._speech_run + 1 if prob > 0.75 else 0
                 if self._speech_run >= BARGE_FRAMES:
                     await self.barge_in(listen=True)
-                    return
-            self._preroll.append(frame)
             return
 
         mode = s["mode"]
@@ -212,7 +229,27 @@ class Session:
                 return
         self._preroll.append(frame)
 
+    def _start_early_stt(self) -> None:
+        self._early = asyncio.create_task(self.ctx.speech.stt(np.concatenate(self._utt)))
+        self._early.add_done_callback(lambda t: t.cancelled() or t.exception())  # a dropped one may fail quietly
+
+    def _drop_early_stt(self) -> None:
+        early, self._early = self._early, None
+        if early:
+            early.cancel()
+
+    def _turn_over(self) -> bool:
+        """Has the user finished? A complete sentence needs less silence than one that stops halfway."""
+        if not self._heard or self._silence < QUICK_END:
+            return False
+        if self._silence >= END_SILENCE:
+            return True
+        early = self._early
+        return (early is not None and early.done() and not early.cancelled() and early.exception() is None
+                and sounds_finished(early.result()[0]))
+
     async def _start_listening(self, reason: str, preroll: bool = False) -> None:
+        self._drop_early_stt()
         self._listening = reason
         self._utt = list(self._preroll) if preroll else []
         self._preroll.clear()
@@ -224,6 +261,7 @@ class Session:
         await self.set_state("listening")
 
     async def _stop_listening(self) -> None:
+        self._drop_early_stt()
         self._listening = None
         self._utt = []
         await self.set_state("idle")
@@ -231,18 +269,24 @@ class Session:
     async def _finish_listening(self) -> None:
         audio = np.concatenate(self._utt) if self._utt else np.zeros(0, dtype=np.int16)
         reason = self._listening
+        early, self._early = self._early, None
         self._listening = None
         self._utt = []
         if len(audio) < 16000 * 0.3 or (reason != "ptt" and not self._heard):
             await self.set_state("idle")
             return
+        self._unanswered = audio
+        self._speech_end = time.perf_counter() - self._silence * FRAME_S
         await self.set_state("thinking")
-        self._task = asyncio.create_task(self._run_turn(audio=audio))
+        self._task = asyncio.create_task(self._run_turn(audio=audio, early=early))
 
     # ---------- interrupting ----------
     async def barge_in(self, listen: bool) -> None:
         task, self._task = self._task, None
         busy = task is not None and not task.done()
+        # Talking again before any answer means the user had only paused, so what they said first still counts.
+        resumed, self._unanswered = self._unanswered if self.state == "thinking" else None, None
+        self._speech_end = None
         if busy:
             task.cancel()
             await self.ctx.brain.interrupt()
@@ -251,13 +295,24 @@ class Session:
         if listen:
             await self._start_listening("barge", preroll=True)
             self._heard = True
+            if busy and resumed is not None and len(resumed) <= RESUME_MAX:
+                self._utt.insert(0, resumed)
         elif busy:
             await self.set_state("idle")
 
     # ---------- one turn ----------
+    async def _transcribe(self, audio: np.ndarray, early: asyncio.Task | None) -> tuple[str, int]:
+        if early is not None:
+            try:
+                return await early
+            except Exception as e:
+                log.warning("early transcription failed, trying again: %s", e or type(e).__name__)
+        return await self.ctx.speech.stt(audio)
+
     async def _run_turn(self, audio: np.ndarray | None = None, text: str | None = None,
-                        internal: bool = False) -> None:
-        """One question and answer. `internal`: Kaira's own prompt (the briefing), not shown or saved as a user message."""
+                        internal: bool = False, early: asyncio.Task | None = None) -> None:
+        """One question and answer. `internal`: Kaira's own prompt (the briefing), not shown or saved as a user message.
+        `early`: the transcription of `audio`, if it was started while waiting for the user to finish."""
         self._turn += 1
         turn = f"{self.sid}.{self._turn}"
         log.info("turn %s started (%s)", turn, "voice" if audio is not None else "briefing" if internal else "typed")
@@ -265,11 +320,16 @@ class Session:
         timings: dict[str, int] = {}
         spoken: list[str] = []
         reply_id = f"a{turn}-{int(time.time() * 1000)}"
+        if audio is None:
+            self._unanswered = self._speech_end = None
         try:
             await self.set_state("thinking")
             if audio is not None:
+                if self._speech_end is not None:
+                    timings["silence_ms"] = int((t0 - self._speech_end) * 1000)
                 try:
-                    text, timings["stt_ms"] = await self.ctx.speech.stt(audio)
+                    text, timings["stt_ms"] = await self._transcribe(audio, early)
+                    timings["stt_wait_ms"] = int((time.perf_counter() - t0) * 1000)
                 except Exception as e:
                     await self.send({"type": "error", "message": f"Speech recognition failed: {e}"})
                     await self.set_state("idle")
@@ -302,6 +362,7 @@ class Session:
                         await self.send({"type": "transcript", "id": reply_id, "role": "assistant",
                                          "text": full.strip(), "final": False})
                     elif ev["type"] == "tool":
+                        timings["tools"] = timings.get("tools", 0) + 1
                         await self.send({"type": "tool", "name": ev["name"], "label": ev["label"]})
                     elif ev["type"] == "error":
                         await self.send({"type": "error", "message": ev["message"]})
@@ -386,6 +447,7 @@ class Session:
 
     async def close(self) -> None:
         self.closed = True
+        self._drop_early_stt()
         if self._task and not self._task.done():
             self._task.cancel()
             await self.ctx.brain.interrupt()

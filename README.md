@@ -41,6 +41,8 @@ The login is stored in the `claude-config` Docker volume, so it survives restart
 | Push to talk | Hold **Space** or the **Hold to talk** button. Works in every mode. |
 
 - **Interrupt:** start talking while Kaira speaks, or click **Stop**.
+- **Pausing:** a sentence that sounds complete is answered after about half a second of silence, an unfinished one
+  after 0.7 s. If you carry on before Kaira answers, what you said first is kept.
 - **Type:** use the box under the conversation.
 - **New chat:** starts a fresh Claude session and reloads persona and memory. After a restart (not New chat),
   Kaira also gets your last 20 messages so it can pick up where you left off.
@@ -125,7 +127,12 @@ and the backups. Copy the backups out first.
 ## Notes
 
 - System stats describe the Docker VM, not Windows itself.
-- Everything runs on the CPU. If replies feel slow, set `WHISPER_MODEL=base.en` and pick Haiku.
+- Everything runs on the CPU. If replies feel slow, look at the timings: `docker compose logs backend | grep turn`.
+  `heard … ms` is the whole wait from the end of your question until the dashboard starts playing the answer.
+  If every stage is slow, the PC is probably short of memory and Windows has moved the models to disk: close other
+  programs. Otherwise pick Haiku, or set `WHISPER_MODEL=base.en`.
+- While a dashboard is open, the speech models run briefly once a minute so they stay fast. Each new Claude session
+  also starts with one tiny warm-up message.
 - The dashboard only listens on `127.0.0.1`. To use it from your phone, put both devices on the same Tailscale
   account, run `tailscale serve --bg http://127.0.0.1:8765`, and add the `https://….ts.net` address to
   `KAIRA_ALLOWED_ORIGINS` in `.env` (keep the localhost entries). Don't use Tailscale Funnel: Kaira has no password.

@@ -40,6 +40,7 @@ export class Player {
   private nextTime = 0;
   private ended = true;
   private data = new Float32Array(1024);
+  onStarted: () => void = () => {};
   onDrained: () => void = () => {};
 
   constructor(private rate = 24000) {}
@@ -47,7 +48,8 @@ export class Player {
   /** Must run inside a user gesture once (browser autoplay rules). */
   unlock(): void {
     if (!this.ctx) {
-      this.ctx = new AudioContext();
+      // Same rate as the speech, so the pieces of a sentence join up without clicks.
+      this.ctx = new AudioContext({ sampleRate: this.rate, latencyHint: "interactive" });
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 1024;
       this.analyser.connect(this.ctx.destination);
@@ -66,9 +68,12 @@ export class Player {
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.analyser!);
-    const start = Math.max(ctx.currentTime + 0.04, this.nextTime);
+    // Speech arrives in 0.2 s pieces; the small lead covers uneven delivery on mobile networks.
+    // Rounded to whole samples so consecutive pieces line up exactly.
+    const start = Math.ceil(Math.max(ctx.currentTime + 0.08, this.nextTime) * this.rate - 0.001) / this.rate;
     src.start(start);
     this.nextTime = start + buf.duration;
+    if (this.ended) this.onStarted();
     this.ended = false;
     this.sources.add(src);
     src.onended = () => {

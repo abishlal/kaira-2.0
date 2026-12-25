@@ -31,6 +31,7 @@ log = logging.getLogger("kaira")
 ALERT_RESEND_S = 60      # resend an alert that no dashboard confirmed
 ALERT_MAX_LATE = dt.timedelta(hours=12)
 BACKUP_KEEP = 7
+KEEP_WARM_S = 60         # with a dashboard open, don't let the speech models sit idle longer than this
 
 
 class Hub:
@@ -56,6 +57,12 @@ class Hub:
             await asyncio.sleep(3)
             if self.sessions:
                 await self.broadcast({"type": "widget", "name": "system", "data": system_stats.snapshot()})
+
+    async def loop_keep_warm(self) -> None:
+        while True:
+            await asyncio.sleep(3)
+            if self.sessions and all(s.state == "idle" for s in self.sessions):
+                await self.ctx.speech.warm(idle_s=KEEP_WARM_S)
 
     async def loop_weather(self) -> None:
         while True:
@@ -215,6 +222,7 @@ async def lifespan(_app: FastAPI):
     tasks = [
         asyncio.create_task(ctx.brain.start()),
         asyncio.create_task(ctx.hub.loop_system()),
+        asyncio.create_task(ctx.hub.loop_keep_warm()),
         asyncio.create_task(ctx.hub.loop_weather()),
         asyncio.create_task(ctx.hub.loop_reminders()),
         asyncio.create_task(ctx.hub.loop_backups()),
