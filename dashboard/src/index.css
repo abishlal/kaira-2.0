@@ -15,7 +15,27 @@ body {
   @apply font-sans antialiased;
 }
 
+/* The phone layout scrolls inside its panels, so don't let a drag pull the page to refresh. */
+@media (max-width: 1023px) {
+  body {
+    overscroll-behavior: none;
+  }
+}
+
+/* Phone with the keyboard open, or turned sideways: leave the height to the conversation. */
+@media (max-width: 1023px) and (max-height: 560px) {
+  .short-hide {
+    display: none;
+  }
+}
+
 @layer components {
+  /* Press and hold without the phone selecting text, scrolling or opening a menu. */
+  .touch-hold {
+    @apply select-none;
+    touch-action: none;
+    -webkit-touch-callout: none;
+  }
   .panel {
     @apply rounded-2xl border border-white/[0.07] bg-ink-900/70 shadow-[0_0_0_1px_rgba(34,211,238,0.02),0_20px_40px_-20px_rgba(0,0,0,0.6)] backdrop-blur-md;
   }

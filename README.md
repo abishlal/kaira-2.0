@@ -126,5 +126,8 @@ and the backups. Copy the backups out first.
 
 - System stats describe the Docker VM, not Windows itself.
 - Everything runs on the CPU. If replies feel slow, set `WHISPER_MODEL=base.en` and pick Haiku.
-- The dashboard only listens on `127.0.0.1`. Phone access over your network would need HTTPS for the mic.
+- The dashboard only listens on `127.0.0.1`. To use it from your phone, put both devices on the same Tailscale
+  account, run `tailscale serve --bg http://127.0.0.1:8765`, and add the `https://….ts.net` address to
+  `KAIRA_ALLOWED_ORIGINS` in `.env` (keep the localhost entries). Don't use Tailscale Funnel: Kaira has no password.
+- On a phone the dashboard has Talk and Today tabs, and Chrome's menu can install it as an app.
 - A custom "Hey Kaira" wake word needs a trained openWakeWord model. Put it in the image and set `KAIRA_WAKE_WORD`.

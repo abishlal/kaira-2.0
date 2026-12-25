@@ -102,6 +102,14 @@ interface HistoryRow {
   text: string;
 }
 
+/** Android only allows notifications through the service worker; desktop uses it too when it's there. */
+async function notify(body: string, tag: string) {
+  const options = { body, tag, icon: "/icon-192.png" };
+  const reg = await navigator.serviceWorker?.getRegistration();
+  if (reg?.active) await reg.showNotification("Kaira reminder", options);
+  else new Notification("Kaira reminder", options);
+}
+
 export function useKaira() {
   const [connected, setConnected] = useState(false);
   const [state, setState] = useState<KState>("idle");
@@ -230,7 +238,7 @@ export function useKaira() {
             sock.send(JSON.stringify({ type: "alert_ack", id: a.id }));
             if (isNew) player.current.chime();
             if (document.hidden && "Notification" in window && Notification.permission === "granted") {
-              new Notification("Kaira reminder", { body: a.text, tag: `kaira-${a.id}`, icon: "/favicon.svg" });
+              notify(a.text, `kaira-${a.id}`).catch((e) => console.warn("notification failed", e));
             }
             break;
           }
