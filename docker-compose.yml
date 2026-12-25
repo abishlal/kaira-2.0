@@ -24,8 +24,7 @@ services:
     ports:
       - "127.0.0.1:${KAIRA_PORT:-8765}:8000"   # localhost only
     env_file:
-      - path: .env
-        required: false
+      - .env
     environment:
       MODELS_URL: http://models:9000
       KAIRA_PUBLIC_PORT: ${KAIRA_PORT:-8765}   # the dashboard's address, for the origin check
