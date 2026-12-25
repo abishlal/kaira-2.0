@@ -10,15 +10,20 @@ import pytest
 import config
 import session as session_module
 from listening import FRAME
-from session import AUDIO_CHUNK, END_SILENCE, QUICK_END, Session
+from session import AUDIO_CHUNK, EARLY_STT_MAX, END_SILENCE, QUICK_END, Session
 
-TALK = np.full(FRAME, 1000, dtype=np.int16).tobytes()
-QUIET = np.zeros(FRAME, dtype=np.int16).tobytes()
+
+def sound(level):
+    """A frame that the fake voice detector scores as level / 1000."""
+    return np.full(FRAME, level, dtype=np.int16).tobytes()
+
+
+TALK, SOFT_TALK, FAINT, QUIET = sound(900), sound(600), sound(400), sound(0)
 
 
 class FakeVoiceActivity:
     def prob(self, frame):
-        return 0.9 if frame.any() else 0.0
+        return frame[0] / 1000
 
 
 class FakeSpeech:
@@ -26,6 +31,10 @@ class FakeSpeech:
         self.texts = list(texts)     # one per stt call; an exception is raised instead
         self.heard: list[int] = []   # length of each stt call's audio, in frames
         self.pcm = b"\x01\x00" * 24000
+        self.warmed = 0
+
+    def warm_soon(self):
+        self.warmed += 1
 
     async def stt(self, pcm):
         self.heard.append(len(pcm) // FRAME)
@@ -39,12 +48,14 @@ class FakeSpeech:
 
 
 class FakeBrain:
-    def __init__(self, answers=True):
-        self.answers = answers
+    def __init__(self, answers=True, tool=None):
+        self.answers, self.tool = answers, tool
         self.asked: list[str] = []
 
     async def ask(self, text):
         self.asked.append(text)
+        if self.tool:
+            yield {"type": "tool", "name": self.tool, "label": self.tool}
         if not self.answers:
             await asyncio.sleep(3600)
         yield {"type": "text", "text": "Here is the answer."}
@@ -137,6 +148,103 @@ def test_talking_again_before_the_answer_keeps_the_first_part(make):
         await feed(s, QUIET, QUICK_END)
         assert s.ctx.brain.asked == ["Book a table.", "Book a table for two."]
         assert s.ctx.speech.heard[1] == first + 6 + 2
+        await s.close()
+    asyncio.run(run())
+
+
+def test_short_addition_before_the_answer_is_heard(make):
+    s = make(FakeSpeech("Remind me to call Mom.", "Remind me to call Mom at two."), FakeBrain(answers=False))
+
+    async def run():
+        await feed(s, TALK, 5)
+        await feed(s, QUIET, QUICK_END + 2)
+        assert s.state == "thinking"
+        await feed(s, SOFT_TALK, 2)
+        await feed(s, QUIET, QUICK_END)
+        assert s.ctx.brain.asked[-1] == "Remind me to call Mom at two."
+        await s.close()
+    asyncio.run(run())
+
+
+def test_question_that_used_a_tool_is_not_asked_again(make):
+    s = make(FakeSpeech("Remind me to call Mom.", "Thank you Kaira."), FakeBrain(answers=False, tool="add_reminder"))
+
+    async def run():
+        await feed(s, TALK, 5)
+        await feed(s, QUIET, QUICK_END)
+        assert s.state == "thinking"
+        await feed(s, SOFT_TALK, 3)
+        assert s.state == "thinking"  # not a pause any more, so it takes clear speech to interrupt
+        await feed(s, TALK, 4)
+        assert s.state == "listening"
+        await feed(s, QUIET, QUICK_END)
+        assert s.ctx.speech.heard[1] <= 5 + 4 + 2  # only the new words (and their short lead-in)
+        await s.close()
+    asyncio.run(run())
+
+
+def test_noise_after_letting_go_of_the_talk_button_does_not_interrupt(make):
+    s = make(FakeSpeech("What time is it?"), FakeBrain(answers=False))
+
+    async def run():
+        await s.on_message({"type": "ptt", "down": True})
+        await feed(s, TALK, 6)
+        await s.on_message({"type": "ptt", "down": False})
+        await feed(s, SOFT_TALK, 3)
+        assert s.state == "thinking" and s.ctx.brain.asked == ["What time is it?"]
+        await s.close()
+    asyncio.run(run())
+
+
+def test_quiet_last_words_are_transcribed(make):
+    s = make(FakeSpeech("Remind me at seven.", "Remind me at seven in the evening."))
+
+    async def run():
+        await feed(s, TALK, 5)
+        await feed(s, QUIET, 2)
+        await feed(s, FAINT, 3)
+        await feed(s, QUIET, 3)
+        assert s.ctx.brain.asked == ["Remind me at seven in the evening."]
+        assert s.ctx.speech.heard == [7, 11]  # the second one starts once the faint words are over
+        await s.close()
+    asyncio.run(run())
+
+
+def test_long_recording_is_only_transcribed_once(make):
+    s = make(FakeSpeech("A long question?"))
+    length = EARLY_STT_MAX // FRAME + 1
+
+    async def run():
+        await feed(s, TALK, length)
+        await feed(s, QUIET, END_SILENCE - 1)
+        assert s.state == "listening" and s.ctx.speech.heard == []
+        await feed(s, QUIET, 1)
+        assert s.ctx.brain.asked == ["A long question?"]
+        assert s.ctx.speech.heard == [length + END_SILENCE]
+        await s.close()
+    asyncio.run(run())
+
+
+def test_full_pause_is_needed_when_interrupting_is_turned_off(make):
+    s = make(FakeSpeech("Remind me to call Mom."))
+    config.update_settings({"barge_in": False})
+
+    async def run():
+        await feed(s, TALK, 5)
+        await feed(s, QUIET, END_SILENCE - 1)
+        assert s.state == "listening"
+        await feed(s, QUIET, 1)
+        assert s.ctx.brain.asked == ["Remind me to call Mom."]
+        await s.close()
+    asyncio.run(run())
+
+
+def test_models_are_warmed_up_as_soon_as_the_user_starts_talking(make):
+    s = make(FakeSpeech())
+
+    async def run():
+        await feed(s, TALK, 2)
+        assert s.state == "listening" and s.ctx.speech.warmed == 1
         await s.close()
     asyncio.run(run())
 

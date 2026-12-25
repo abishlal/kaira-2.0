@@ -213,6 +213,24 @@ def test_stuck_warm_up_gets_a_fresh_session(db, recorder):
     assert "".join(e["text"] for e in events if e["type"] == "text") == "Hello."
 
 
+def test_question_waits_for_a_stuck_warm_up_to_be_replaced(db, recorder):
+    brain, clients, _ = make_brain(db, recorder, [[HANG], [delta("Hello."), result()]],
+                                   warm_up_timeout=0.1, lock_timeout=0.05)
+
+    async def slow_disconnect():
+        await asyncio.sleep(0.1)
+
+    async def run():
+        await brain.start()
+        clients[0].disconnect = slow_disconnect
+        await asyncio.sleep(0.02)  # the warm-up is running
+        return await collect(brain, "hi")
+
+    events = asyncio.run(run())
+    assert [e["text"] for e in events if e["type"] == "text"] == ["Hello."]
+    assert not [e for e in events if e["type"] == "error"]
+
+
 def test_no_login_reports_error_without_starting(db, recorder):
     turn = TurnState()
     brain = Brain(build_tools(db, recorder, turn), db, turn, client_factory=lambda o: FakeClient([]),

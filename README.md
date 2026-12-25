@@ -42,7 +42,8 @@ The login is stored in the `claude-config` Docker volume, so it survives restart
 
 - **Interrupt:** start talking while Kaira speaks, or click **Stop**.
 - **Pausing:** a sentence that sounds complete is answered after about half a second of silence, an unfinished one
-  after 0.7 s. If you carry on before Kaira answers, what you said first is kept.
+  after 0.7 s (always 0.7 s if **Let me interrupt** is off in Settings). If you carry on before Kaira answers or
+  starts using a tool, what you said first is kept.
 - **Type:** use the box under the conversation.
 - **New chat:** starts a fresh Claude session and reloads persona and memory. After a restart (not New chat),
   Kaira also gets your last 20 messages so it can pick up where you left off.
@@ -93,6 +94,12 @@ docker build -f backend/Dockerfile --target test -t kaira-test .
 ```
 ```bash
 docker run --rm kaira-test
+```
+
+The speech service has a few of its own, with fake models:
+
+```bash
+docker run --rm -v ./models:/app:ro kaira-models python -m unittest test_server
 ```
 
 To try the real thing without a mic (this uses Claude and adds to your chat history):

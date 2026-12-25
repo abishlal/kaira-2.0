@@ -1,4 +1,6 @@
-from speech import SentenceSplitter, clean_for_speech, sounds_finished
+import asyncio
+
+from speech import KEEP_WARM_S, SentenceSplitter, SpeechClient, clean_for_speech, sounds_finished
 
 
 def split(chunks):
@@ -43,6 +45,23 @@ def test_sounds_finished():
     assert sounds_finished("Turn it off.")
     for text in ("", "Remind me to.", "I want tea and...", "remember that my name is", "Jarvis."):
         assert not sounds_finished(text), text
+
+
+def test_models_are_only_warmed_up_after_sitting_idle():
+    async def run():
+        speech, posts = SpeechClient("http://127.0.0.1:9"), []
+
+        async def post(path, **_):
+            posts.append(path)
+        speech._http.post = post
+        for _ in range(2):
+            speech.warm_soon()
+            await asyncio.sleep(0)
+        assert posts == ["/warm"]
+        speech._last_used -= KEEP_WARM_S
+        await speech.warm()
+        assert posts == ["/warm"] * 2
+    asyncio.run(run())
 
 
 def test_voice_saved_by_an_older_version_is_replaced(db):

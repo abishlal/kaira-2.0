@@ -48,7 +48,7 @@ class Brain:
     turn_timeout = 120.0     # whole reply
     connect_timeout = 30.0
     lock_timeout = 10.0      # waiting for the previous reply to wind down
-    warm_up_timeout = 8.0    # below lock_timeout, so a question asked meanwhile still gets its turn
+    warm_up_timeout = 5.0    # normally takes 2 to 3 s
 
     def __init__(self, toolset: Toolset, db: DB, turn: TurnState,
                  client_factory: Callable[..., ClaudeSDKClient] = ClaudeSDKClient,
@@ -201,6 +201,9 @@ class Brain:
     # ---------- asking ----------
     async def ask(self, text: str) -> AsyncIterator[dict]:
         """Yields {"type": "text"|"tool"|"done"|"error", ...}. Stop iterating any time; call interrupt() first."""
+        if self._warm_task and not self._warm_task.done():
+            # A stuck warm-up replaces the session, which can take longer than lock_timeout. It always ends by itself.
+            await asyncio.wait({self._warm_task}, timeout=self.warm_up_timeout + self.connect_timeout)
         try:
             await asyncio.wait_for(self._lock.acquire(), self.lock_timeout)
         except TimeoutError:

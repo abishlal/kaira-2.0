@@ -1,5 +1,6 @@
 """Client for the models container, plus text helpers for speech."""
 
+import asyncio
 import re
 import time
 
@@ -7,14 +8,26 @@ import httpx
 import numpy as np
 
 
+KEEP_WARM_S = 60   # while someone may talk to Kaira, don't let the speech models sit idle longer than this
+
+
 class SpeechClient:
     def __init__(self, base_url: str):
         self._http = httpx.AsyncClient(base_url=base_url, timeout=httpx.Timeout(60, connect=5))
         self._last_used = float("-inf")
+        self._warm_task: asyncio.Task | None = None
 
-    async def warm(self, idle_s: float = 0) -> None:
-        """Run the models once if they haven't been used for `idle_s`: after sitting idle they start very slowly."""
-        if time.monotonic() - self._last_used < idle_s:
+    def _idle(self) -> bool:
+        return time.monotonic() - self._last_used >= KEEP_WARM_S
+
+    def warm_soon(self) -> None:
+        """Like warm(), but without waiting for it."""
+        if self._idle():
+            self._warm_task = asyncio.create_task(self.warm())
+
+    async def warm(self) -> None:
+        """Run the models once if they haven't been used for a while: after sitting idle they start very slowly."""
+        if not self._idle():
             return
         self._last_used = time.monotonic()
         try:

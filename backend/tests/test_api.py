@@ -42,6 +42,13 @@ def test_dashboard_socket_gets_hello_and_widgets(client):
         assert widgets == {"system", "reminders", "weather", "memory"}
 
 
+def test_speech_models_are_warmed_up_before_the_dashboard_has_loaded(client, monkeypatch):
+    warmed = []
+    monkeypatch.setattr(main.ctx.speech, "warm_soon", lambda: warmed.append(True))
+    with client.websocket_connect("/ws", headers=GOOD) as ws:
+        assert ws.receive_json()["type"] == "hello" and warmed
+
+
 # ---------- memory API ----------
 def test_memory_crud(client):
     fact = client.post("/api/memory", json={"text": "Prefers tea", "category": "preferences"}, headers=GOOD).json()

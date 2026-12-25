@@ -27,6 +27,8 @@ _SESSION_IDS = itertools.count(1)
 
 FRAME_S = FRAME / 16000           # 0.08 s
 EARLY_STT = 2                     # 0.16 s of silence: start transcribing already, in case the user is done
+EARLY_STT_MAX = 16000 * 10        # ...but not for longer recordings: a wasted transcription would hold up the real one
+FAINT_SPEECH = 0.25               # too quiet to count as speech, but it may still be a softly spoken last word
 QUICK_END = 6                     # 0.48 s of silence ends a turn if the transcript is in and sounds finished
 END_SILENCE = 9                   # 0.72 s of silence ends a turn regardless
 START_SPEECH = 2                  # frames of speech to start listening in hands-free mode
@@ -58,7 +60,8 @@ class Session:
         self._speech_run = 0
         self._follow_up_until = 0.0
         self._early: asyncio.Task | None = None       # transcription started during a pause
-        self._unanswered: np.ndarray | None = None    # the question being worked on, until Kaira starts to answer
+        self._unanswered: np.ndarray | None = None    # the question being worked on, until Kaira answers or acts
+        self._ended_by_pause = False                  # ...and it ended with silence, not by releasing the talk button
         self._speech_end: float | None = None         # when the user stopped talking (for timing)
         self._task: asyncio.Task | None = None
         self._playback_done = asyncio.Event()
@@ -196,7 +199,9 @@ class Session:
                 self._drop_early_stt()  # not done yet, so that transcript is incomplete
             elif self._heard:
                 self._silence += 1
-                if self._silence == EARLY_STT:
+                if prob > FAINT_SPEECH:
+                    self._drop_early_stt()  # it would miss a quiet last word
+                elif self._early is None and self._silence >= EARLY_STT:
                     self._start_early_stt()
             if self._turn_over() or self._listen_frames >= MAX_UTTERANCE:
                 await self._finish_listening()
@@ -207,8 +212,11 @@ class Session:
         if self.state in ("thinking", "speaking"):
             self._preroll.append(frame)
             if s["barge_in"]:
-                self._speech_run = self._speech_run + 1 if prob > 0.75 else 0
-                if self._speech_run >= BARGE_FRAMES:
+                # Nothing is playing yet that the mic could pick up, so a short "at two" is enough to carry on.
+                carry_on = self.state == "thinking" and self._unanswered is not None and self._ended_by_pause
+                level, frames = (0.5, START_SPEECH) if carry_on else (0.75, BARGE_FRAMES)
+                self._speech_run = self._speech_run + 1 if prob > level else 0
+                if self._speech_run >= frames:
                     await self.barge_in(listen=True)
             return
 
@@ -230,6 +238,8 @@ class Session:
         self._preroll.append(frame)
 
     def _start_early_stt(self) -> None:
+        if sum(map(len, self._utt)) > EARLY_STT_MAX:
+            return
         self._early = asyncio.create_task(self.ctx.speech.stt(np.concatenate(self._utt)))
         self._early.add_done_callback(lambda t: t.cancelled() or t.exception())  # a dropped one may fail quietly
 
@@ -244,11 +254,14 @@ class Session:
             return False
         if self._silence >= END_SILENCE:
             return True
+        if not get_settings()["barge_in"]:  # then the user can't carry on once the turn has ended
+            return False
         early = self._early
         return (early is not None and early.done() and not early.cancelled() and early.exception() is None
                 and sounds_finished(early.result()[0]))
 
     async def _start_listening(self, reason: str, preroll: bool = False) -> None:
+        self.ctx.speech.warm_soon()  # while the user is still talking
         self._drop_early_stt()
         self._listening = reason
         self._utt = list(self._preroll) if preroll else []
@@ -276,6 +289,7 @@ class Session:
             await self.set_state("idle")
             return
         self._unanswered = audio
+        self._ended_by_pause = reason != "ptt"
         self._speech_end = time.perf_counter() - self._silence * FRAME_S
         await self.set_state("thinking")
         self._task = asyncio.create_task(self._run_turn(audio=audio, early=early))
@@ -284,7 +298,7 @@ class Session:
     async def barge_in(self, listen: bool) -> None:
         task, self._task = self._task, None
         busy = task is not None and not task.done()
-        # Talking again before any answer means the user had only paused, so what they said first still counts.
+        # Talking again before Kaira answers or acts means the user had only paused, so the first part still counts.
         resumed, self._unanswered = self._unanswered if self.state == "thinking" else None, None
         self._speech_end = None
         if busy:
@@ -363,6 +377,7 @@ class Session:
                                          "text": full.strip(), "final": False})
                     elif ev["type"] == "tool":
                         timings["tools"] = timings.get("tools", 0) + 1
+                        self._unanswered = None  # asking this again could do the same thing twice
                         await self.send({"type": "tool", "name": ev["name"], "label": ev["label"]})
                     elif ev["type"] == "error":
                         await self.send({"type": "error", "message": ev["message"]})

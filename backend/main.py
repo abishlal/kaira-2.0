@@ -31,7 +31,6 @@ log = logging.getLogger("kaira")
 ALERT_RESEND_S = 60      # resend an alert that no dashboard confirmed
 ALERT_MAX_LATE = dt.timedelta(hours=12)
 BACKUP_KEEP = 7
-KEEP_WARM_S = 60         # with a dashboard open, don't let the speech models sit idle longer than this
 
 
 class Hub:
@@ -62,7 +61,7 @@ class Hub:
         while True:
             await asyncio.sleep(3)
             if self.sessions and all(s.state == "idle" for s in self.sessions):
-                await self.ctx.speech.warm(idle_s=KEEP_WARM_S)
+                await self.ctx.speech.warm()
 
     async def loop_weather(self) -> None:
         while True:
@@ -344,6 +343,7 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close(code=1008)  # policy violation; before accept this is an HTTP 403
         return
     await ws.accept()
+    ctx.speech.warm_soon()  # right away: the first question may come before the dashboard has finished loading
     session = Session(ws, ctx)
     try:
         await session.send({

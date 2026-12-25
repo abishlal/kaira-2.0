@@ -36,6 +36,7 @@ FULL_WINDOW = 3000
 RETRY_WINDOW = 1500
 MIN_WINDOW = 800
 WINDOW_MARGIN = 200
+TEMPERATURES = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]  # Whisper's own list: it moves on to the next one when it gets stuck
 
 
 class ShortWindowWhisper(WhisperModel):
@@ -86,23 +87,29 @@ def _whisper_text(audio: np.ndarray, vad: bool) -> str:
         windows = [needed, FULL_WINDOW]
     else:
         windows = [FULL_WINDOW]
+    limit = min(200, 20 + int(seconds * 12))
     text = ""
     for window in windows:
+        last = window == windows[-1]
         whisper.window = window
         segments, _ = whisper.transcribe(
             audio,
             language="en",
             beam_size=1,
-            temperature=0.0,  # no slow re-tries at higher temperatures
-            max_new_tokens=None if window == FULL_WINDOW else min(200, 20 + int(seconds * 12)),
+            # The first try is kept short and quick; the last one has all of Whisper's own means against repeating.
+            temperature=TEMPERATURES if last else 0.0,
+            max_new_tokens=None if last else limit,
             vad_filter=vad,
             vad_parameters={"threshold": 0.35, "min_speech_duration_ms": 150} if vad else None,
             condition_on_previous_text=False,
             initial_prompt=STT_HINT or None,
             without_timestamps=True,
         )
+        segments = list(segments)
         text = " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
-        if not _repeats_itself(text):
+        # Text that was cut off is incomplete or a repetition. CTranslate2 stops at about half of max_new_tokens.
+        cut_off = any(len(s.tokens) >= limit // 2 for s in segments)
+        if not cut_off and not _repeats_itself(text):
             break
     return text
 
@@ -137,15 +144,19 @@ def _synthesize(text: str, speed: float) -> bytes:
     return (samples * 32767).astype(np.int16).tobytes()
 
 
-def _warm_up() -> None:
-    """Run everything once. After sitting idle the first real request would otherwise take several times longer."""
+# Run everything once. After sitting idle the first real request would otherwise take several times longer.
+def _warm_up_stt() -> None:
     silence = np.zeros(16000, dtype=np.float32)
     _whisper_text(silence, vad=True)   # the voice filter; it drops the silence, so Whisper itself doesn't run here
     _whisper_text(silence, vad=False)  # Whisper
+
+
+def _warm_up_tts() -> None:
     _synthesize("Ready when you are.", 1.0)
 
 
-_warm_up()
+_warm_up_stt()
+_warm_up_tts()
 
 app = FastAPI(title="kaira-models")
 
@@ -180,7 +191,8 @@ async def stt(request: Request):
 @app.post("/warm")
 async def warm():
     async with stt_lock:
-        await run_in_threadpool(_warm_up)
+        await run_in_threadpool(_warm_up_stt)
+    await run_in_threadpool(_warm_up_tts)  # without the lock, so a question asked meanwhile needn't wait for the voice
     return {"ok": True}
 
 
