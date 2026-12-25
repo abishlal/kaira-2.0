@@ -4,12 +4,23 @@ import type { Msg } from "../kaira";
 import { Panel } from "./Panel";
 
 export function Transcript({ messages, onSend, disabled }: { messages: Msg[]; onSend: (t: string) => void; disabled: boolean }) {
-  const end = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   const [text, setText] = useState("");
 
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "end" });
+    // Scroll only this box. scrollIntoView would also scroll the whole page on a phone.
+    const el = box.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [messages]);
+
+  // Stay on the newest message when the box changes size: phone keyboard, rotation, switching tabs.
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => { el.scrollTop = el.scrollHeight; });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -20,9 +31,9 @@ export function Transcript({ messages, onSend, disabled }: { messages: Msg[]; on
   };
 
   return (
-    <Panel title="Conversation" icon={<MessageSquare className="h-3.5 w-3.5" />} className="min-h-[320px] lg:min-h-0 lg:flex-1">
+    <Panel title="Conversation" icon={<MessageSquare className="h-3.5 w-3.5" />} className="min-h-0 flex-1">
       <div className="flex h-full flex-col">
-        <div className="-mr-2 min-h-0 flex-1 space-y-3 overflow-y-auto pr-2" aria-live="polite">
+        <div ref={box} className="-mr-2 min-h-0 flex-1 space-y-3 overflow-y-auto pr-2" aria-live="polite">
           {messages.length === 0 && (
             <p className="pt-6 text-center text-sm text-slate-500">Your conversation shows up here.</p>
           )}
@@ -40,7 +51,6 @@ export function Transcript({ messages, onSend, disabled }: { messages: Msg[]; on
               </p>
             </div>
           ))}
-          <div ref={end} />
         </div>
         <form onSubmit={submit} className="mt-3 flex gap-2">
           <label htmlFor="composer" className="sr-only">Message Kaira</label>
@@ -51,7 +61,7 @@ export function Transcript({ messages, onSend, disabled }: { messages: Msg[]; on
             placeholder="Type to Kaira…"
             autoComplete="off"
             disabled={disabled}
-            className="min-w-0 flex-1 rounded-xl border border-white/10 bg-ink-950/60 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-glow-cyan/60 focus:outline-none disabled:opacity-50"
+            className="min-w-0 flex-1 rounded-xl border border-white/10 bg-ink-950/60 px-3.5 py-2.5 text-base text-slate-100 lg:text-sm placeholder:text-slate-500 focus:border-glow-cyan/60 focus:outline-none disabled:opacity-50"
           />
           <button type="submit" disabled={disabled || !text.trim()} className="btn-primary" aria-label="Send">
             <Send className="h-4 w-4" />

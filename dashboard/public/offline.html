@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#05070d" />
+    <title>Kaira</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #05070d; color: #e2e8f0; font: 16px/1.6 system-ui, sans-serif; }
+      main { max-width: 20rem; padding: 1.5rem; }
+      h1 { font-size: 1.25rem; }
+      ul { padding-left: 1.2rem; color: #94a3b8; }
+      button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: .75rem 1.25rem; background: #22d3ee; color: #05070d; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Can't reach Kaira</h1>
+      <p>Check that:</p>
+      <ul>
+        <li>Tailscale is on, on this device</li>
+        <li>your PC is on and awake</li>
+        <li>Docker and Tailscale are running on the PC</li>
+      </ul>
+      <button onclick="location.reload()">Try again</button>
+    </main>
+  </body>
+</html>
