@@ -7,7 +7,7 @@ Claude Code CLI with your Claude subscription (no per-token API billing).
 ```
 Browser dashboard  ──WebSocket──▶  backend container                 ──HTTP──▶  models container
  mic (16 kHz)                      wake word (openWakeWord)                     Whisper small.en (STT)
- orb, transcript, widgets          voice activity (Silero)                      Kokoro (TTS)
+ orb, transcript, widgets          voice activity (Silero)                      Piper (TTS)
  speaker (24 kHz)  ◀────────────   Claude Agent SDK + tools, SQLite
 ```
 
@@ -74,8 +74,8 @@ day at 9 pm", "Good morning", "Remember that I prefer Celsius",
 |---|---|
 | Personality and rules | `workspace/CLAUDE.md` (click New chat after editing) |
 | Long-term memory | The **Memory** panel (stored in the database; the old `workspace/memory.md` was imported once and renamed to `memory.md.imported`) |
-| Voice, speed, model, city, mode | Settings (gear icon) |
-| Speech model, CPU threads, port, time zone | `.env` (copy from `.env.example`, then run `docker compose up -d --build`) |
+| Speaking speed, model, city, mode | Settings (gear icon) |
+| Voice, speech model, CPU threads, port, time zone | `.env` (copy from `.env.example`, then run `docker compose up -d --build`) |
 | Tools | `backend/tools.py` |
 
 Claude can only use Kaira's tools plus web search and fetch. Shell, file and edit tools are blocked, so a misheard

@@ -1,4 +1,4 @@
-# Kaira models: speech-to-text (faster-whisper) and text-to-speech (Kokoro), CPU only.
+# Kaira models: speech-to-text (faster-whisper) and text-to-speech (Piper), CPU only.
 # Pinned by digest for repeatable builds (see backend/Dockerfile for how to update).
 FROM python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
 
@@ -13,13 +13,11 @@ RUN pip install -r requirements.txt
 ARG WHISPER_MODEL=small.en
 ENV WHISPER_MODEL=${WHISPER_MODEL}
 RUN python -c "from faster_whisper import WhisperModel; WhisperModel('${WHISPER_MODEL}', device='cpu', compute_type='int8', download_root='/models/whisper')"
-RUN mkdir -p /models/kokoro \
- && curl -fsSL -o /models/kokoro/kokoro-v1.0.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx \
- && curl -fsSL -o /models/kokoro/voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin \
- && printf '%s\n' \
-    "7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc0ef3636a6c5  /models/kokoro/kokoro-v1.0.onnx" \
-    "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d  /models/kokoro/voices-v1.0.bin" \
-  | sha256sum -c -
+# The voice comes after Whisper, so switching it only downloads the new Piper model (about 60 MB).
+ARG TTS_VOICE=en_US-ryan-medium
+ENV TTS_VOICE=${TTS_VOICE}
+RUN mkdir -p /models/piper && python -m piper.download_voices "${TTS_VOICE}" --data-dir /models/piper \
+ && test -s "/models/piper/${TTS_VOICE}.onnx" && test -s "/models/piper/${TTS_VOICE}.onnx.json"
 
 COPY server.py .
 RUN useradd -m kaira && chown -R kaira /models

@@ -6,21 +6,25 @@ GET  /voices                                     -> {"voices": [...]}
 GET  /health
 """
 
+import math
 import os
 import threading
 import time
 
 import numpy as np
-import onnxruntime as ort
 from fastapi import FastAPI, HTTPException, Request, Response
 from faster_whisper import WhisperModel
-from kokoro_onnx import Kokoro
+from piper import PiperVoice, SynthesisConfig
 from pydantic import BaseModel
+from scipy.signal import resample_poly
 from starlette.concurrency import run_in_threadpool
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small.en")
 CPU_THREADS = int(os.environ.get("CPU_THREADS", "4"))
+STT_HINT = os.environ.get("STT_HINT", "")
+TTS_VOICE = os.environ.get("TTS_VOICE", "en_US-ryan-medium")
+OUT_RATE = 24000  # what the backend and dashboard play
 
 whisper = WhisperModel(
     WHISPER_MODEL,
@@ -29,14 +33,7 @@ whisper = WhisperModel(
     cpu_threads=CPU_THREADS,
     download_root=f"{MODEL_DIR}/whisper",
 )
-# Kokoro is fastest with a few threads; more threads contend and slow it down (measured: 4 -> ~1.1 s, default -> ~1.9 s).
-_opts = ort.SessionOptions()
-_opts.intra_op_num_threads = int(os.environ.get("TTS_THREADS", "4"))
-_opts.inter_op_num_threads = 1
-kokoro = Kokoro.from_session(
-    ort.InferenceSession(f"{MODEL_DIR}/kokoro/kokoro-v1.0.onnx", _opts), f"{MODEL_DIR}/kokoro/voices-v1.0.bin"
-)
-VOICES = sorted(kokoro.get_voices())
+piper = PiperVoice.load(f"{MODEL_DIR}/piper/{TTS_VOICE}.onnx")
 
 stt_lock = threading.Lock()
 tts_lock = threading.Lock()
@@ -48,58 +45,72 @@ HALLUCINATIONS = {
 }
 
 
+def _whisper_text(audio: np.ndarray, vad: bool) -> str:
+    segments, _ = whisper.transcribe(
+        audio,
+        language="en",
+        beam_size=1,
+        vad_filter=vad,
+        vad_parameters={"threshold": 0.35, "min_speech_duration_ms": 150} if vad else None,
+        condition_on_previous_text=False,
+        initial_prompt=STT_HINT or None,
+        without_timestamps=True,
+    )
+    return " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
+
+
 def _transcribe(pcm: bytes) -> dict:
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     t0 = time.perf_counter()
+    # Raise quiet speech (soft voice, distant mic) to a normal level: the voice filter would drop it as silence.
+    peak = float(np.abs(audio).max())
+    if 0.002 < peak < 0.5:
+        audio = audio * min(12.0, 0.7 / peak)
     with stt_lock:
-        segments, _ = whisper.transcribe(
-            audio,
-            language="en",
-            beam_size=1,
-            vad_filter=False,
-            condition_on_previous_text=False,
-            without_timestamps=True,
-            hotwords="Kaira",
-        )
-        parts = [s.text.strip() for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
-    text = " ".join(p for p in parts if p).strip()
+        text = _whisper_text(audio, vad=True)
+        # The backend already judged this to be speech, so if the filter removed everything, try once without it.
+        if not text and float(np.sqrt(np.mean(audio**2))) > 0.01:
+            text = _whisper_text(audio, vad=False)
     if text.lower() in HALLUCINATIONS:
         text = ""
     return {"text": text, "ms": int((time.perf_counter() - t0) * 1000)}
 
 
-def _lang_for(voice: str) -> str:
-    return "en-gb" if voice.startswith("b") else "en-us"
-
-
-def _synthesize(text: str, voice: str, speed: float) -> bytes:
+def _synthesize(text: str, speed: float) -> bytes:
     with tts_lock:
-        samples, _sr = kokoro.create(text, voice=voice, speed=speed, lang=_lang_for(voice))
+        chunks = list(piper.synthesize(text, SynthesisConfig(length_scale=piper.config.length_scale / speed)))
+    if not chunks:  # nothing pronounceable, such as "..."
+        return b""
+    samples = np.concatenate([c.audio_float_array for c in chunks])
+    rate = chunks[0].sample_rate
+    if rate != OUT_RATE:
+        g = math.gcd(OUT_RATE, rate)
+        samples = resample_poly(samples, OUT_RATE // g, rate // g)
     samples = np.clip(samples, -1.0, 1.0)
     return (samples * 32767).astype(np.int16).tobytes()
 
 
 # Warm up both models so the first real request is fast.
 _transcribe(np.zeros(16000, dtype=np.int16).tobytes())
-_synthesize("Ready.", "af_heart" if "af_heart" in VOICES else VOICES[0], 1.0)
+_synthesize("Ready.", 1.0)
 
 app = FastAPI(title="kaira-models")
 
 
 class TTSRequest(BaseModel):
     text: str
-    voice: str = "af_heart"
+    voice: str = TTS_VOICE  # one voice is baked in; anything else falls back to it
     speed: float = 1.0
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "whisper": WHISPER_MODEL, "voices": len(VOICES)}
+    return {"ok": True, "whisper": WHISPER_MODEL, "tts": TTS_VOICE, "voices": 1}
 
 
 @app.get("/voices")
 def voices():
-    return {"voices": VOICES}
+    return {"voices": [TTS_VOICE]}
 
 
 @app.post("/stt")
@@ -115,8 +126,6 @@ async def tts(req: TTSRequest):
     text = req.text.strip()
     if not text:
         raise HTTPException(400, "empty text")
-    if req.voice not in VOICES:
-        raise HTTPException(400, f"unknown voice {req.voice}")
     speed = min(max(req.speed, 0.5), 2.0)
-    pcm = await run_in_threadpool(_synthesize, text, req.voice, speed)
-    return Response(pcm, media_type="application/octet-stream", headers={"X-Sample-Rate": "24000"})
+    pcm = await run_in_threadpool(_synthesize, text, speed)
+    return Response(pcm, media_type="application/octet-stream", headers={"X-Sample-Rate": str(OUT_RATE)})

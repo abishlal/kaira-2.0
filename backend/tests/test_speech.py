@@ -36,3 +36,13 @@ def test_clean_for_speech_strips_markdown_links_and_units():
     assert clean_for_speech("**Sure**, see [docs](http://x.y) - it's 28°C") == "Sure, see docs - it's 28 degrees"
     assert clean_for_speech("- item one\n- item two") == "item one item two"
     assert clean_for_speech("visit https://example.com now") == "visit a link now"
+
+
+def test_voice_saved_by_an_older_version_is_replaced(db):
+    import config
+
+    db.set_kv("settings", {"voice": "af_heart", "speed": 1.2})
+    config.init(db)
+    settings = config.get_settings()
+    assert settings["voice"] == config.DEFAULTS["voice"]
+    assert settings["speed"] == 1.2

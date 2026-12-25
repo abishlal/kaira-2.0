@@ -28,7 +28,7 @@ PERSONA_FILE = WORKSPACE / "CLAUDE.md"
 
 DEFAULTS = {
     "mode": "wake",          # wake | handsfree | ptt
-    "voice": "af_heart",
+    "voice": os.environ.get("TTS_VOICE", "en_US-ryan-medium"),
     "speed": 1.05,
     "barge_in": True,
     "city": os.environ.get("KAIRA_CITY", ""),
@@ -84,6 +84,7 @@ def get_settings() -> dict:
         if _settings is None:
             stored = (_db.get_kv("settings", {}) if _db else {}) or {}
             _settings = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}}
+            _settings["voice"] = DEFAULTS["voice"]  # one voice is built in (TTS_VOICE); drop older saved choices
         return dict(_settings)
 
 

@@ -2,14 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Sunrise, X } from "lucide-react";
 import type { Settings } from "../kaira";
 
-const ACCENTS: Record<string, string> = { a: "American", b: "British" };
-const GENDER: Record<string, string> = { f: "female", m: "male" };
+const ACCENTS: Record<string, string> = { en_US: "American", en_GB: "British" };
 
+/** "en_US-ryan-medium" (a Piper voice) -> "Ryan · American" */
 function voiceLabel(v: string): string {
-  const [prefix, name] = v.split("_");
-  const accent = ACCENTS[prefix?.[0]] ?? prefix?.[0]?.toUpperCase();
-  const gender = GENDER[prefix?.[1]] ?? "";
-  return `${name ? name[0].toUpperCase() + name.slice(1) : v} · ${accent} ${gender}`.trim();
+  const [locale, name] = v.split("-");
+  if (!name) return v;
+  return `${name[0].toUpperCase() + name.slice(1)} · ${ACCENTS[locale] ?? locale}`;
 }
 
 export function SettingsDialog({
@@ -56,8 +55,6 @@ export function SettingsDialog({
       d.showModal();
     } else if (!open && d.open) d.close();
   }, [open, settings.city, settings.user_name]);
-
-  const englishVoices = voices.filter((v) => v.startsWith("a") || v.startsWith("b"));
 
   return (
     <dialog
@@ -107,7 +104,7 @@ export function SettingsDialog({
 
         <Field label="Voice">
           <select className="input" value={settings.voice} onChange={(e) => onChange({ voice: e.target.value })}>
-            {englishVoices.map((v) => (
+            {voices.map((v) => (
               <option key={v} value={v}>{voiceLabel(v)}</option>
             ))}
           </select>
