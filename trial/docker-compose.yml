@@ -1,0 +1,92 @@
+# A second Kaira for trying things out, next to the real one: http://localhost:8766. Her Friday works on a pretend server, and asks on
+# a pretend Telegram: http://localhost:8767. She has her own memory and conversation, and shares only the real Kaira's login and
+# speech service, so the real one has to run. From the main folder:
+#   bash server/pretend/start.sh
+#   docker compose -f trial/docker-compose.yml up -d --build
+# Away with it, and with what it saved: docker compose -f trial/docker-compose.yml down -v, and docker rm -fv pretend-server
+name: kaira-pet-trial
+
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+      target: runtime
+    image: kaira-pet-trial-backend
+    ports:
+      - "127.0.0.1:8766:8000"   # localhost only
+    environment:
+      MODELS_URL: http://models:9000
+      KAIRA_PUBLIC_PORT: 8766
+      KAIRA_MODEL: ${KAIRA_MODEL:-haiku}
+      TTS_VOICE: ${TTS_VOICE:-en_US-ryan-medium}
+      TZ: ${TZ:-Asia/Kolkata}
+      DESK_SOCKET: /run/desk/desk.sock
+    volumes:
+      - ../workspace:/app/workspace
+      - data:/data
+      - claude-config:/home/kaira/.claude
+      - desk-kaira:/run/desk:ro
+    networks: [kaira]
+    restart: "no"
+
+  friday:
+    image: kaira-pet-trial-backend
+    command: [python, /app/agents/runner.py, friday]
+    depends_on: [backend, desk]
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - desk-friday:/run/agent:ro
+      - claude-config:/home/kaira/.claude
+    healthcheck: { disable: true }
+    restart: "no"
+
+  desk:
+    build:
+      context: ..
+      dockerfile: desk/Dockerfile
+      target: runtime
+    image: kaira-pet-trial-desk
+    depends_on: [telegram]
+    init: true
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      TELEGRAM_API: http://telegram:8081
+      DESK_EYES: /run/kaira/eyes.sock
+      DESK_HANDS: /run/kaira/hands.sock
+    volumes:
+      - desk-data:/data
+      - desk-kaira:/run/desk/kaira
+      - desk-friday:/run/desk/friday
+      - server:/run/kaira:ro
+    restart: "no"
+
+  telegram:   # made up: nothing of it reaches the real Telegram
+    image: kaira-pet-trial-desk
+    command: [python, /tests/pretend_telegram.py, /data/telegram.json]
+    init: true
+    ports:
+      - "127.0.0.1:8767:8081"   # localhost only
+    volumes:
+      - ../desk/tests:/tests:ro
+      - desk-data:/data     # it puts its own made-up key there for the desk
+    restart: "no"
+
+networks:
+  default:
+  kaira:
+    name: kaira_default
+    external: true
+
+volumes:
+  data:
+  desk-data:
+  desk-kaira:
+  desk-friday:
+  server:                       # the pretend server's two socket files
+    name: kaira-pretend
+    external: true
+  claude-config:
+    name: kaira_claude-config
+    external: true

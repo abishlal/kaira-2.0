@@ -1,0 +1,13 @@
+{
+  "jellyfin": "http://127.0.0.1:8096",
+  "jellyfin_key": "/etc/friday/jellyfin",
+  "disk": "/srv/media",
+  "movies": "/srv/media/movies/friday",
+  "box": "/srv/media/friday",
+  "loader": ["sudo", "-n", "/usr/bin/systemctl", "start", "--no-block", "friday-movie@{key}.service"],
+  "stop_loader": ["sudo", "-n", "/usr/bin/systemctl", "stop", "friday-movie@{key}.service"],
+  "backups_on_the_same_disk": true,
+  "keep_free_gb": 200,
+  "never_interrupt": ["restic", "sftp-server", "rsync", "rclone"],
+  "off": ["sudo", "-n", "/usr/bin/systemctl", "poweroff"]
+}

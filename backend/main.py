@@ -1,4 +1,4 @@
-"""Kaira backend: WebSocket voice pipeline, REST API, dashboard widgets, static dashboard."""
+"""Kaira's program: one conversation over a WebSocket and on Telegram, her small memory, her mood, and her page."""
 
 import asyncio
 import datetime as dt
@@ -6,148 +6,126 @@ import json
 import logging
 import os
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
 
-import briefing
 import config
-import system_stats
-import weather
 from brain import Brain
-from config import BACKUP_DIR, DATA_DIR, MODELS_URL, STATIC_DIR, WAKE_WORD, get_settings, update_settings
-from db import DB, FACT_CATEGORIES
-from listening import WakeWord
+from chat import TelegramChat
+from config import BACKUP_DIR, DATA_DIR, DESK_SOCKET, MODELS_URL, STATIC_DIR, get_settings, update_settings
+from db import DB
+from desk import Desk
+from mood import Mood
 from security import OriginGuard, origin_allowed
 from session import Session
 from speech import SpeechClient
-from tools import TurnState, build_tools
+from tools import MAX_FACTS, TurnState, build_tools
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("kaira")
 
-ALERT_RESEND_S = 60      # resend an alert that no dashboard confirmed
-ALERT_MAX_LATE = dt.timedelta(hours=12)
-BACKUP_KEEP = 7
+BACKUP_KEEP = 3
+MOOD_S = 1
+MAX_TRIES = 2   # she begins to tell how a job went this often; after that the desk tells it on Telegram
 
 
 class Hub:
-    """Tracks connected dashboards, pushes widget updates, and delivers reminder alerts."""
+    """Knows the open pages and other clients, and brings them what's new."""
 
     def __init__(self, ctx: "Context"):
         self.ctx = ctx
         self.sessions: set[Session] = set()
-        self._alerts_sent: dict[int, float] = {}  # reminder id -> monotonic time last sent (awaiting ack)
-        self._briefing_task: asyncio.Task | None = None
+        self.tries: Counter[int] = Counter()   # ended jobs that she began to tell on a page
+        self._report_task: asyncio.Task | None = None
+        self._shown: dict | None = None        # what the clients saw last about Friday
+        self.left: asyncio.Task | None = None  # an answer that goes on although its client lost the connection
 
-    async def broadcast(self, msg: dict) -> None:
-        await asyncio.gather(*(s.send(msg) for s in list(self.sessions)), return_exceptions=True)
+    async def broadcast(self, msg: dict, but: Session | None = None) -> None:
+        """Doesn't wait long for a phone whose connection hangs. That one gets it later, if it comes back."""
+        if sending := [asyncio.create_task(s.send(msg)) for s in self.sessions if s is not but]:
+            await asyncio.wait(sending, timeout=1)
+
+    async def drop_left(self) -> None:
+        """The user is back and asks something else, which needn't wait for that answer."""
+        if self.left is asyncio.current_task():   # it's the question itself, which was still being understood
+            return
+        left, self.left = self.left, None
+        if left and not left.done():
+            left.cancel()
+            await self.ctx.brain.interrupt()
 
     async def broadcast_widget(self, name: str) -> None:
-        await self.broadcast({"type": "widget", "name": name, "data": await self.ctx.widget(name)})
+        await self.broadcast({"type": "widget", "name": name, "data": self.ctx.widget(name)})
 
     async def broadcast_claude(self) -> None:
         await self.broadcast({"type": "claude", **self.ctx.claude_status()})
 
-    async def loop_system(self) -> None:
+    # ---------- speech ----------
+    async def loop_speech(self) -> None:
+        """Notice when the speech service goes away or comes back, so that dashboards can offer Talk or only typing."""
+        await self.ctx.speech.check()
         while True:
-            await asyncio.sleep(3)
-            if self.sessions:
-                await self.broadcast({"type": "widget", "name": "system", "data": system_stats.snapshot()})
-
-    async def loop_keep_warm(self) -> None:
-        while True:
-            await asyncio.sleep(3)
+            await asyncio.sleep(10)
             if self.sessions and all(s.state == "idle" for s in self.sessions):
-                await self.ctx.speech.warm()
+                await self.check_speech()
 
-    async def loop_weather(self) -> None:
-        while True:
-            await asyncio.sleep(900)
-            if self.sessions:
-                await self.broadcast_widget("weather")
+    async def check_speech(self) -> None:
+        before = bool(self.ctx.speech.ok)
+        if await self.ctx.speech.check() != before:
+            await self.broadcast(self.ctx.speech_status())
+            self.ctx.speech.warm_soon()
 
-    # ---------- reminders ----------
-    async def loop_reminders(self) -> None:
-        """Every 5 s: send due reminders (they stay pending until a dashboard confirms the alert),
-        then check whether the morning briefing is due."""
-        while True:
-            await asyncio.sleep(5)
-            try:
-                await self.check_reminders()
-            except Exception:
-                log.exception("reminder check failed")
-            try:
-                await self.check_briefing()
-            except Exception:
-                log.exception("briefing check failed")
+    # ---------- her mood, and whether Claude is there ----------
+    async def watch_mood(self, session: Session) -> None:
+        """Only runs while this client is there."""
+        claude = self.ctx.claude_status()
+        while not session.closed:
+            await session.show_mood()
+            if (now := self.ctx.claude_status()) != claude:   # it's also back when nobody says so
+                claude = now
+                await session.send({"type": "claude", **now})
+            await asyncio.sleep(MOOD_S)
 
-    # ---------- morning briefing ----------
+    # ---------- Friday's jobs ----------
     def _newest_session(self) -> Session | None:
-        live = [s for s in self.sessions if not s.closed]
-        return max(live, key=lambda s: s.connected_at) if live else None
+        """Of the dashboards that the user can see. One in a hidden tab, or on a locked phone, doesn't count."""
+        seen = [s for s in self.sessions if not s.closed and s.visible]
+        return max(seen, key=lambda s: s.connected_at) if seen else None
 
-    async def check_briefing(self, now: dt.datetime | None = None) -> bool:
-        now = now or dt.datetime.now()
-        if self._newest_session() is None:
-            return False  # catch up when the dashboard opens, within the morning window
-        if not briefing.is_due(get_settings(), now, self.ctx.db.get_kv("briefing_last")):
-            return False
-        return await self.start_briefing(now)
+    @property
+    def untold(self) -> list[int]:
+        """Jobs that ended without the user having heard of it, and that Kaira should still tell."""
+        return [i for i in self.ctx.desk.unreported if i not in self.ctx.turn.heard and self.tries[i] < MAX_TRIES]
 
-    async def start_briefing(self, now: dt.datetime | None = None) -> bool:
+    async def loop_desk(self) -> None:
+        while self.ctx.desk:
+            try:
+                await self.check_desk()
+            except Exception:
+                log.exception("desk check failed")
+            await asyncio.sleep(5)
+
+    async def check_desk(self) -> None:
+        """Show how Friday is doing, and tell the user how ended jobs went: in the newest dashboard that they see, or else on
+        Telegram. If Kaira can't, the desk does it after a minute."""
+        await self.ctx.desk.refresh()
+        self.ctx.mood.look(self.ctx.desk.overview)
+        if (now := self.ctx.widget("friday")) != self._shown:   # not every news comes from here: she also asks while she answers
+            self._shown = now
+            await self.broadcast_widget("friday")
         target = self._newest_session()
-        if target is None or (self._briefing_task and not self._briefing_task.done()):
-            return False
-        # Mark today first so a slow or interrupted briefing never repeats; "play now" also counts for today.
-        self.ctx.db.set_kv("briefing_last", (now or dt.datetime.now()).date().isoformat())
-        log.info("morning briefing started in session %s", target.sid)
-        self._briefing_task = asyncio.create_task(target.briefing())
-        return True
-
-    async def check_reminders(self) -> None:
-        live = [s for s in self.sessions if not s.closed]
-        if not live:
+        ids = self.untold
+        if not ids or self._report_task and not self._report_task.done():
             return
-        now = dt.datetime.now()
-        for r in self.ctx.db.due_reminders(now.isoformat(timespec="minutes")):
-            rid, due = r["id"], dt.datetime.fromisoformat(r["due"])
-            if now - due > ALERT_MAX_LATE:
-                # Too stale to announce. A one-off stays in the list; a repeating one skips to its next time.
-                self.ctx.db.alert_delivered(rid)
-                self._alerts_sent.pop(rid, None)
-                if self.ctx.db.get_reminder(rid)["repeat"]:
-                    await self.broadcast_widget("reminders")  # its next time changed
-                continue
-            last = self._alerts_sent.get(rid)
-            if last is not None and time.monotonic() - last < ALERT_RESEND_S:
-                continue
-            late = now - due > dt.timedelta(minutes=2)
-            await self.broadcast({"type": "alert", "id": rid, "text": r["text"], "due": r["due"], "late": late})
-            if last is None:  # speak only the first time; resends just show the banner again
-                spoken = (f"Reminder from {due.strftime('%I:%M %p').lstrip('0')}: {r['text']}." if late
-                          else f"Reminder: {r['text']}.")
-                target = max(live, key=lambda s: s.connected_at)  # speak in the newest dashboard only
-                asyncio.create_task(target.announce(spoken))
-                log.info("reminder %s sent", rid)
-            else:
-                log.warning("reminder %s not confirmed, resending", rid)
-            self._alerts_sent[rid] = time.monotonic()
+        if target:
+            self._report_task = asyncio.create_task(target.report_job())
+        elif self.ctx.desk.overview["telegram"] == "connected":
+            self._report_task = asyncio.create_task(self.ctx.chat.report(ids))
 
-    async def ack_alert(self, rid: int) -> None:
-        if rid in self._alerts_sent:
-            self.ctx.db.alert_delivered(rid)  # a repeating reminder moves on to its next time here
-            del self._alerts_sent[rid]
-            log.info("reminder %s confirmed by dashboard", rid)
-            if self.ctx.db.get_reminder(rid)["repeat"]:
-                await self.broadcast_widget("reminders")
-
-    def forget_alert(self, rid: int) -> None:
-        self._alerts_sent.pop(rid, None)
-
-    # ---------- backups ----------
+    # ---------- the daily copy of her database ----------
     async def loop_backups(self) -> None:
         await asyncio.sleep(30)
         while True:
@@ -155,7 +133,8 @@ class Hub:
                 await asyncio.to_thread(self.ctx.backup_now)
             except Exception:
                 log.exception("backup failed")
-            await asyncio.sleep(6 * 3600)  # checks 4x a day; writes at most one file per day
+            tomorrow = dt.datetime.combine(dt.date.today() + dt.timedelta(days=1), dt.time(0, 5))
+            await asyncio.sleep(max(60.0, tomorrow.timestamp() - time.time()))
 
 
 class Context:
@@ -163,19 +142,17 @@ class Context:
         self.db = DB(DATA_DIR / "kaira.db")
         config.init(self.db)
         self.speech = SpeechClient(MODELS_URL)
+        self.speech.names = lambda: ["Kaira", "Friday", "Telegram"]
         self.hub = Hub(self)
         self.turn = TurnState()
-        self.tools = build_tools(self.db, self.hub.broadcast_widget, self.turn)
+        self.desk = Desk(DESK_SOCKET) if DESK_SOCKET else None
+        self.tools = build_tools(self.db, self.hub.broadcast_widget, self.turn, self.desk)
         self.brain = Brain(self.tools, self.db, self.turn)
-        self.wake_error: str | None = None
+        self.mood = Mood(unwell=lambda: bool(self.brain.error) and not self.brain.ready)
+        self.chat = TelegramChat(self)
 
-    def make_wake_word(self) -> WakeWord | None:
-        try:
-            return WakeWord(WAKE_WORD)
-        except Exception as e:
-            self.wake_error = str(e)
-            log.error("wake word unavailable: %s", e)
-            return None
+    def speech_status(self) -> dict:
+        return {"type": "speech", "ok": bool(self.speech.ok), "voices": self.speech.voices}
 
     def claude_status(self) -> dict:
         return {"ready": self.brain.ready, "error": self.brain.error, "model": self.brain.model}
@@ -193,22 +170,10 @@ class Context:
         log.info("backup written: %s", dest.name)
         return dest.name
 
-    async def widget(self, name: str):
-        if name == "system":
-            return system_stats.snapshot()
-        if name == "reminders":
-            return self.db.list_reminders()
+    def widget(self, name: str):
         if name == "memory":
-            return self.db.list_facts()
-        if name == "weather":
-            city = get_settings()["city"]
-            if not city:
-                return {"error": "Set your city in settings"}
-            try:
-                return await weather.get_weather(city)
-            except Exception as e:
-                return {"error": str(e)}
-        return None
+            return {"facts": self.db.list_facts(), "most": MAX_FACTS}
+        return self.desk and self.desk.widget()   # "friday". None = this Kaira was set up without Friday
 
 
 ctx: Context
@@ -218,14 +183,8 @@ ctx: Context
 async def lifespan(_app: FastAPI):
     global ctx
     ctx = Context()
-    tasks = [
-        asyncio.create_task(ctx.brain.start()),
-        asyncio.create_task(ctx.hub.loop_system()),
-        asyncio.create_task(ctx.hub.loop_keep_warm()),
-        asyncio.create_task(ctx.hub.loop_weather()),
-        asyncio.create_task(ctx.hub.loop_reminders()),
-        asyncio.create_task(ctx.hub.loop_backups()),
-    ]
+    tasks = [asyncio.create_task(work) for work in (ctx.brain.start(), ctx.hub.loop_speech(), ctx.hub.loop_desk(), ctx.chat.run(),
+                                                    ctx.hub.loop_backups())]
     yield
     for t in tasks:
         t.cancel()
@@ -237,7 +196,7 @@ app.add_middleware(OriginGuard)
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "models": await ctx.speech.health(), "claude": ctx.claude_status(),
+    return {"ok": True, "models": await ctx.speech.check(limit=2), "claude": ctx.claude_status(),
             "recoveries": ctx.brain.recoveries}
 
 
@@ -247,95 +206,35 @@ async def read_settings():
     return get_settings()
 
 
-@app.post("/api/settings")
+@app.patch("/api/settings")
 async def write_settings(patch: dict):
-    before = get_settings()
     after = update_settings(patch)
     await ctx.hub.broadcast({"type": "settings", "settings": after})
-    if after["model"] != before["model"]:
-        await ctx.brain.set_model(after["model"])
-        await ctx.hub.broadcast_claude()
-    if after["city"] != before["city"]:
-        await ctx.hub.broadcast_widget("weather")
     return after
 
 
-# ---------- morning briefing ----------
-@app.post("/api/briefing")
-async def play_briefing():
-    """Play the briefing now in the newest open dashboard."""
-    ok = await ctx.hub.start_briefing()
-    if not ok:
-        raise HTTPException(409, "No open dashboard, or a briefing is already playing.")
-    return {"ok": True}
-
-
-# ---------- reminders ----------
-@app.delete("/api/reminders/{rid}")
-async def delete_reminder(rid: int):
-    ok = ctx.db.delete_reminder(rid)
-    ctx.hub.forget_alert(rid)
-    await ctx.hub.broadcast_widget("reminders")
-    return {"ok": ok}
-
-
-@app.post("/api/reminders/{rid}/done")
-async def done_reminder(rid: int, occurrence: str | None = None):
-    ok = ctx.db.complete_reminder(rid, occurrence)
-    ctx.hub.forget_alert(rid)
-    await ctx.hub.broadcast_widget("reminders")
-    return {"ok": ok}
-
-
-@app.post("/api/reminders/{rid}/snooze")
-async def snooze_reminder(rid: int, minutes: int = 10):
-    due = (dt.datetime.now() + dt.timedelta(minutes=min(max(minutes, 1), 24 * 60))).isoformat(timespec="minutes")
-    ok = ctx.db.snooze_reminder(rid, due)
-    ctx.hub.forget_alert(rid)
-    await ctx.hub.broadcast_widget("reminders")
-    return {"ok": ok, "due": due}
-
-
-# ---------- memory ----------
-class FactIn(BaseModel):
-    text: str = Field(min_length=1, max_length=500)
-    category: str = "other"
-
-
-class FactPatch(BaseModel):
-    text: str | None = Field(default=None, max_length=500)
-    category: str | None = None
-
-
+# ---------- her memory: the user can look at it and delete. To add or change something, they tell her ----------
 @app.get("/api/memory")
 async def list_memory():
-    return {"facts": ctx.db.list_facts(), "categories": list(FACT_CATEGORIES)}
+    return ctx.widget("memory")
 
 
-@app.post("/api/memory")
-async def add_memory(body: FactIn):
-    fid = ctx.db.add_fact(body.text, body.category, source="dashboard")
-    await ctx.hub.broadcast_widget("memory")
-    return ctx.db.get_fact(fid)
-
-
-@app.patch("/api/memory/{fid}")
-async def edit_memory(fid: int, body: FactPatch):
-    if not ctx.db.update_fact(fid, body.text, body.category):
-        raise HTTPException(404, "no such fact")
-    await ctx.hub.broadcast_widget("memory")
-    return ctx.db.get_fact(fid)
-
-
-@app.delete("/api/memory/{fid}")
-async def delete_memory(fid: int):
-    if not ctx.db.delete_fact(fid):
-        raise HTTPException(404, "no such fact")
+@app.delete("/api/memory/{number}")
+async def delete_memory(number: int):
+    if not ctx.db.delete_fact(number):
+        raise HTTPException(404, "There is no such line.")
     await ctx.hub.broadcast_widget("memory")
     return {"ok": True}
 
 
-# ---------- voice ----------
+@app.delete("/api/memory")
+async def forget_everything():
+    ctx.db.clear_facts()
+    await ctx.hub.broadcast_widget("memory")
+    return {"ok": True}
+
+
+# ---------- the conversation. The README describes the messages under "Another client" ----------
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     if not origin_allowed(ws.headers.get("origin")):
@@ -344,22 +243,22 @@ async def ws_endpoint(ws: WebSocket):
         return
     await ws.accept()
     ctx.speech.warm_soon()  # right away: the first question may come before the dashboard has finished loading
-    session = Session(ws, ctx)
+    ctx.mood.active()
+    session, tasks = Session(ws, ctx), []
     try:
         await session.send({
             "type": "hello",
             "settings": get_settings(),
-            "voices": await ctx.speech.voices(),
             "history": ctx.db.recent_messages(),
             "claude": ctx.claude_status(),
-            "models": await ctx.speech.health(),
-            "wake_word": WAKE_WORD.replace("_", " "),
-            "wake_ok": session.wake is not None,
             "audio_rate": 24000,
         })
-        for name in ("system", "reminders", "weather", "memory"):
-            await session.send({"type": "widget", "name": name, "data": await ctx.widget(name)})
+        await session.send(ctx.speech_status())  # as last seen: asking now would hold up the page while speech is away
+        for name in ("memory", "friday"):
+            await session.send({"type": "widget", "name": name, "data": ctx.widget(name)})
         ctx.hub.sessions.add(session)  # only after hello, so broadcasts never arrive first
+        tasks = [asyncio.create_task(ctx.hub.watch_mood(session)),
+                 asyncio.create_task(ctx.hub.check_speech())]  # it may have changed while no dashboard was open
         while True:
             message = await ws.receive()
             if message["type"] == "websocket.disconnect":
@@ -375,6 +274,8 @@ async def ws_endpoint(ws: WebSocket):
         pass
     finally:
         ctx.hub.sessions.discard(session)
+        for task in tasks[:1]:
+            task.cancel()
         await session.close()
 
 

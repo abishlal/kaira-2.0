@@ -1,0 +1,20 @@
+name = "Friday"
+about = "looks after the user's home server and the apps on it. It can tell what runs there, how much memory, disk and processor is used, what an app's messages say and since when a fault shows in them, how an app is set up, how the nightly backup and its weekly copy went, which updates wait, which apps have a newer version and what is new in it, when and why an app stopped or the server restarted, who logged in, how many logins failed, whether the user's websites can be reached from outside, what takes up the space on the disks, and what went wrong or changed during the last week. It also checks the user's own Docker images on Docker Hub: what could be better about them, each with a text for Claude that repairs it. It writes a weekly report"
+looks = ["overview", "usage", "logs", "setup", "backup", "updates", "security", "logins", "starts", "space", "sites", "versions", "my-images", "week", "history"]
+figures = ["overview", "apps", "usage", "backup", "updates", "starts", "space", "sites", "versions"]   # nobody else can write a text that stands in them
+first = ["overview", "apps"]   # shown to the agent with every job, which saves a round
+minutes = 5
+max_looks = 15
+model = "haiku"
+
+[acting]   # if the desk can also change something on the server (DESK_HANDS), these come on top, and she gets acting.md
+looks = ["apps", "news"]
+actions = ["restart", "stop", "start", "update", "go_back", "tidy", "quiet"]
+about = "It makes its own plan for what the user wants, also with several steps, for several apps or for later, such as tonight at eleven, and does it after their yes on Telegram. So a wish in free words is enough, such as 'the start page is slow, do something about it'. It can restart, stop and start nearly every app, update some, put the version from before the last update back, remove what updates left behind, and stop telling about something in the user's Docker images that they are fine with. It can't change or delete anything else. Once a week it looks by itself for newer versions, reads what is new, and asks if one is worth it. When something goes wrong, it looks for the reason by itself and tells it or asks. The user can move its weekly report, its look for new versions and its look at their images to another day, or leave them out"
+without = "It can only look: it can't restart, change or delete anything yet"
+
+[second]   # if the desk can reach a second server that is only on when it's needed (DESK_SECOND), and then it gets second.md
+looks = ["second", "link"]
+actions = ["wake", "turn_off", "load_movie", "stop_movie"]
+about = "It looks after the user's second server, too, where Jellyfin and their movies are, and which is mostly off: it can say whether that one is on and how much space is left there, turn it on and turn it off, and load a movie from a link that they sent into Jellyfin. So if they want to watch a movie, or if Jellyfin doesn't work, that's for Friday"
+without = "It knows nothing about a second server"

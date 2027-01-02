@@ -9,5 +9,5 @@ data/
 # personal memory (now lives in the database)
 workspace/memory.md*
 
-# model files downloaded on the host for the Docker build
-backend/wakeword/
+# the voice detector, downloaded on the host for the Docker build (see backend/Dockerfile)
+backend/vad/

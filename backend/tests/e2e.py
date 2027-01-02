@@ -5,30 +5,29 @@ and prints every event. Run inside the backend container:
 
     docker compose exec -T backend python tests/e2e.py "what is two plus two"
     docker compose exec -T backend python tests/e2e.py --text "hello"        # skip audio, type instead
-    docker compose exec -T backend python tests/e2e.py --mode handsfree "..."  # no wake word
+    docker compose exec -T backend python tests/e2e.py --press "..."         # end the question with the button
 """
 
 import argparse
 import asyncio
 import json
+import os
 import time
 import wave
 
 import httpx
 import numpy as np
 import websockets
-from scipy.signal import resample_poly
 
-MODELS = "http://models:9000"
+MODELS = os.environ.get("MODELS_URL", "http://models:9000")
 WS = "ws://localhost:8000/ws"
-API = "http://localhost:8000/api"
 
 
 def tts16k(text: str) -> np.ndarray:
     r = httpx.post(f"{MODELS}/tts", json={"text": text, "voice": "am_michael", "speed": 1.0}, timeout=60)
     r.raise_for_status()
     pcm24 = np.frombuffer(r.content, dtype=np.int16).astype(np.float32)
-    pcm = np.clip(resample_poly(pcm24, 2, 3), -32768, 32767).astype(np.int16)
+    pcm = np.interp(np.arange(0, len(pcm24), 1.5), np.arange(len(pcm24)), pcm24).astype(np.int16)
     loud = np.flatnonzero(np.abs(pcm) > 300)
     return pcm[: loud[-1] + 1] if len(loud) else pcm  # end exactly where the voice ends, for the timing below
 
@@ -48,40 +47,35 @@ async def stream(ws, audio: np.ndarray) -> None:
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("question", nargs="?", default="What is two plus two?")
-    ap.add_argument("--mode", default="wake", choices=["wake", "handsfree", "ptt"])
+    ap.add_argument("--press", action="store_true", help="end the question with the button instead of a pause")
     ap.add_argument("--text", help="send typed text instead of audio")
     ap.add_argument("--out", default="/tmp/kaira-reply.wav")
+    ap.add_argument("--follow", type=float, default=0, metavar="SECONDS",
+                    help="after the answer, wait this long for Kaira to report on a longer job, then stop")
     ap.add_argument("--barge", help="say this while Kaira is speaking, to test interrupting")
     args = ap.parse_args()
-
-    old_mode = httpx.get(f"{API}/settings").json()["mode"]
-    httpx.post(f"{API}/settings", json={"mode": args.mode})
 
     reply = bytearray()
     t0 = time.perf_counter()
     events: list[str] = []
     asked_at = first_audio_at = None
+    answers = 0
     async with websockets.connect(WS, max_size=None) as ws:
         hello = json.loads(await ws.recv())
-        print(f"hello: claude={hello['claude']} models={hello['models']} wake_ok={hello['wake_ok']}")
+        print(f"hello after {time.perf_counter() - t0:.2f}s: claude={hello['claude']}")
 
         async def feed() -> None:
             nonlocal asked_at
             if args.text:
                 await ws.send(json.dumps({"type": "text", "text": args.text}))
                 return
-            parts = [silence(0.6)]
-            if args.mode == "wake":
-                parts += [tts16k("Hey Jarvis."), silence(0.5)]
-            parts += [tts16k(args.question)]
-            audio = np.concatenate(parts)
+            audio = np.concatenate([silence(0.6), tts16k(args.question)])
             print(f"streaming {len(audio) / 16000:.1f}s of audio")
-            if args.mode == "ptt":
-                await ws.send(json.dumps({"type": "ptt", "down": True}))
+            await ws.send(json.dumps({"type": "talk", "on": True}))
             await stream(ws, audio)
             asked_at = time.perf_counter()
-            if args.mode == "ptt":
-                await ws.send(json.dumps({"type": "ptt", "down": False}))
+            if args.press:
+                await ws.send(json.dumps({"type": "talk", "on": False}))
             # keep "mic" alive with silence until the reply is done
             barge_audio = np.concatenate([tts16k(args.barge), silence(1.6)]) if args.barge else None
             while True:
@@ -105,7 +99,7 @@ async def main() -> None:
                     reply.extend(msg)
                     continue
                 m = json.loads(msg)
-                if m["type"] == "widget":
+                if m["type"] in ("widget", "mood"):
                     continue
                 if m["type"] == "transcript" and not m["final"]:
                     continue
@@ -114,14 +108,17 @@ async def main() -> None:
                 if m["type"] == "state" and m["value"] == "speaking":
                     speaking.set()
                 if m["type"] == "audio_end":
+                    answers += 1
                     await ws.send(json.dumps({"type": "playback_done"}))
                 if m["type"] == "state" and m["value"] == "idle" and "audio_end" in events:
-                    break
+                    if not args.follow or answers > 1:
+                        break
+                    asyncio.get_running_loop().call_later(args.follow, lambda: asyncio.ensure_future(ws.close()))
+                    continue
                 if m["type"] == "state" and m["value"] == "idle" and dt > 40:
                     break
         finally:
             feeder.cancel()
-    httpx.post(f"{API}/settings", json={"mode": old_mode})
 
     with wave.open(args.out, "wb") as w:
         w.setnchannels(1)

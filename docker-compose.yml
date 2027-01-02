@@ -1,20 +1,19 @@
+# Kaira. The README says how to start her. Friday is only there with COMPOSE_PROFILES=friday in .env.
 name: kaira
 
 services:
-  models:
+  models:   # her ears and her voice
     build:
       context: ./models
       args:
-        WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
         TTS_VOICE: ${TTS_VOICE:-en_US-ryan-medium}
     image: kaira-models
     environment:
       CPU_THREADS: ${CPU_THREADS:-6}
       STT_HINT: ${STT_HINT:-}
-      HF_HUB_OFFLINE: "1"
     restart: unless-stopped
 
-  backend:
+  backend:   # Kaira and her page
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -29,14 +28,68 @@ services:
       - .env
     environment:
       MODELS_URL: http://models:9000
-      KAIRA_PUBLIC_PORT: ${KAIRA_PORT:-8765}   # the dashboard's address, for the origin check
+      KAIRA_PUBLIC_PORT: ${KAIRA_PORT:-8765}   # the page's address, for the origin check
       TZ: ${TZ:-Asia/Kolkata}
+      DESK_SOCKET: ${COMPOSE_PROFILES:+/run/desk/desk.sock}   # empty = a Kaira without Friday
     volumes:
-      - ./workspace:/app/workspace     # persona (CLAUDE.md) and long-term memory (memory.md)
-      - kaira-data:/data               # settings, history, reminders
+      - ./workspace:/app/workspace     # her character (CLAUDE.md)
+      - kaira-data:/data               # her memory, the conversation, the settings
       - claude-config:/home/kaira/.claude   # Claude Code login
+      - desk-kaira:/run/desk:ro
     restart: unless-stopped
+
+  desk:   # gives Friday its jobs, asks you on Telegram, and holds your bot's key. No open ports, no AI
+    build:
+      context: .
+      dockerfile: desk/Dockerfile
+      target: runtime
+    image: kaira-desk
+    profiles: [friday]
+    init: true
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      DESK_EYES: /run/kaira/eyes.sock    # a script on your server that looks
+      DESK_HANDS: /run/kaira/hands.sock  # server/hands.py, which changes an app. Without it, Friday can only look
+      DESK_SECOND: ${SECOND_SERVER:+/run/kaira/second.sock}   # server/gate.py, the way to a second server that is mostly off
+    volumes:
+      - desk-data:/data
+      - desk-kaira:/run/desk/kaira
+      - desk-friday:/run/desk/friday
+      - ${SERVER_SOCKETS:-/run/kaira}:/run/kaira:ro
+    networks: [desk]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  friday:   # looks after your server. It has no way there but the desk, and does nothing until it gets a job
+    image: kaira-backend
+    profiles: [friday]
+    command: [python, /app/agents/runner.py, friday]
+    depends_on: [backend, desk]
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      AGENT_MODEL: ${FRIDAY_MODEL:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+    volumes:
+      - desk-friday:/run/agent:ro
+      - claude-config:/home/kaira/.claude
+      - ./data/knowledge:/knowledge:ro   # your private notes about the server, as .md files. Git ignores this folder
+    networks: [friday]
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck: { disable: true }
+    restart: unless-stopped
+
+networks:
+  desk:
+  friday:
 
 volumes:
   kaira-data:
   claude-config:
+  desk-data:
+  desk-kaira:
+  desk-friday:

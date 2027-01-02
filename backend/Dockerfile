@@ -18,22 +18,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 
 WORKDIR /app
 COPY backend/requirements.txt .
-# openwakeword pins tflite-runtime on Linux; we use its ONNX models, so install it without deps.
-RUN pip install -r requirements.txt && pip install --no-deps openwakeword==0.6.0
-# Wake-word models, downloaded on the host first (GitHub release downloads can fail inside Docker).
-COPY backend/wakeword/ /usr/local/lib/python3.12/site-packages/openwakeword/resources/models/
+RUN pip install -r requirements.txt
 
 # The Agent SDK ships the Claude Code CLI; expose it as `claude` for logging in.
 RUN ln -s "$(python -c 'import claude_agent_sdk, os; print(os.path.join(os.path.dirname(claude_agent_sdk.__file__), "_bundled", "claude"))')" /usr/local/bin/claude
 
 RUN useradd -m kaira && mkdir -p /data /app/workspace /home/kaira/.claude \
  && chown -R kaira /data /app /home/kaira
+# Needs backend/vad/silero_vad.onnx, downloaded on the host first (GitHub release downloads can fail inside Docker):
+# https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/silero_vad.onnx
 COPY --chown=kaira backend/ ./
+# The agents run from this image too, each in a container of its own: python agents/runner.py <agent>
+COPY agents/ ./agents/
 COPY --from=web --chown=kaira /web/dist ./static
+# With --build-arg PERSONA=/app/persona.md, Kaira uses these instructions instead of the ones in the workspace folder. A
+# server gets them together with the program that way.
+COPY workspace/CLAUDE.md ./persona.md
+ARG PERSONA=
 
 USER kaira
 ENV KAIRA_DATA=/data KAIRA_WORKSPACE=/app/workspace KAIRA_STATIC=/app/static \
-    CLAUDE_CONFIG_DIR=/home/kaira/.claude DISABLE_AUTOUPDATER=1
+    KAIRA_PERSONA=$PERSONA CLAUDE_CONFIG_DIR=/home/kaira/.claude DISABLE_AUTOUPDATER=1
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s CMD curl -fs http://localhost:8000/api/health || exit 1
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

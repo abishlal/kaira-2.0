@@ -1,0 +1,2 @@
+aiogram==3.34.0
+httpx2==2.18.4   # asks the image registries for newer versions, see versions.py

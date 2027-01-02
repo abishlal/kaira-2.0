@@ -5,4 +5,5 @@
 **/.venv
 models/
 workspace/
+!workspace/CLAUDE.md
 *.md

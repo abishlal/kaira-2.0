@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Kaira",
   "short_name": "Kaira",
-  "description": "Personal voice assistant",
+  "description": "A small pet that talks",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -3,66 +3,88 @@
 import asyncio
 import re
 import time
+from collections.abc import Callable
 
 import httpx
 import numpy as np
 
 
-KEEP_WARM_S = 60   # while someone may talk to Kaira, don't let the speech models sit idle longer than this
+STT_LIMIT = httpx.Timeout(120, connect=5)   # two minutes of talk need about half a minute, on a busy server more
+COLD_AFTER_S = 8   # a PC that is short of memory has moved the speech models to its disk by then. Getting them back takes seconds
+A_LITTLE = {"/stt": {"content": bytes(32000)}, "/tts": {"json": {"text": "Ready when you are."}}}   # a second of silence, a few words
+AWAY = (httpx.ConnectError, httpx.ConnectTimeout)
 
 
 class SpeechClient:
     def __init__(self, base_url: str):
         self._http = httpx.AsyncClient(base_url=base_url, timeout=httpx.Timeout(60, connect=5))
-        self._last_used = float("-inf")
-        self._warm_task: asyncio.Task | None = None
+        self._last_used = {"/stt": float("-inf"), "/tts": float("-inf")}
+        self._warming: dict[str, asyncio.Task] = {}   # kept, so that they run to their end
+        self.ok: bool | None = None    # is the speech service there? None = not known yet. Without it, Kaira only writes
+        self.voices: list[str] = []
+        self.names: Callable[[], list[str]] = list   # names that the user may say, so that they are understood
 
-    def _idle(self) -> bool:
-        return time.monotonic() - self._last_used >= KEEP_WARM_S
+    def _idle(self, path: str) -> bool:
+        return time.monotonic() - self._last_used[path] >= COLD_AFTER_S
 
-    def warm_soon(self) -> None:
-        """Like warm(), but without waiting for it."""
-        if self._idle():
-            self._warm_task = asyncio.create_task(self.warm())
+    def wake(self, path: str) -> None:
+        """Run one of the models once if it hasn't been used for a while: the hearing while the user still talks, and the voice
+        while Claude thinks. Not both at once, because then they only slow each other down."""
+        if self.ok is not False and self._idle(path):
+            self._last_used[path] = time.monotonic()
+            self._warming[path] = asyncio.create_task(self._quietly(path, **A_LITTLE[path]))
 
-    async def warm(self) -> None:
-        """Run the models once if they haven't been used for a while: after sitting idle they start very slowly."""
-        if not self._idle():
-            return
-        self._last_used = time.monotonic()
+    async def _quietly(self, path: str, **content) -> None:
         try:
-            await self._http.post("/warm")
+            await self._http.post(path, **content)
         except httpx.HTTPError:
             pass  # only an optimisation; a real problem shows up on the next request
 
-    async def health(self) -> bool:
-        try:
-            return (await self._http.get("/health")).status_code == 200
-        except httpx.HTTPError:
-            return False
+    def warm_soon(self) -> None:
+        """Like warm(), but without waiting for it."""
+        if self._idle("/stt"):
+            self._warming["/warm"] = asyncio.create_task(self.warm())
 
-    async def voices(self) -> list[str]:
+    async def warm(self) -> None:
+        """Run both models once if they haven't been used for a while. Only for when the user is about to talk: otherwise
+        speech does no work."""
+        if not self._idle("/stt") or self.ok is False:
+            return
+        self._last_used = dict.fromkeys(self._last_used, time.monotonic())
+        await self._quietly("/warm")
+
+    async def check(self, limit: float = 8) -> bool:
+        """Is the speech service there? No answer within `limit` seconds changes nothing: it may just be busy."""
         try:
-            r = await self._http.get("/voices")
+            async with asyncio.timeout(limit):
+                r = await self._http.get("/voices")
             r.raise_for_status()
-            return r.json()["voices"]
-        except httpx.HTTPError:
-            return []
+            self.voices, self.ok = r.json()["voices"], True
+        except AWAY:
+            self.ok = False
+        except (httpx.HTTPError, TimeoutError):
+            pass
+        return bool(self.ok)
+
+    async def _post(self, path: str, **content) -> httpx.Response:
+        self._last_used[path] = time.monotonic()
+        try:
+            r = await self._http.post(path, **content)
+        except AWAY:
+            self.ok = False
+            raise
+        r.raise_for_status()
+        return r
 
     async def stt(self, pcm: np.ndarray) -> tuple[str, int]:
-        self._last_used = time.monotonic()
-        r = await self._http.post(
-            "/stt", content=pcm.astype(np.int16).tobytes(), headers={"content-type": "application/octet-stream"}
-        )
-        r.raise_for_status()
+        r = await self._post("/stt", content=pcm.astype(np.int16).tobytes(), timeout=STT_LIMIT,
+                             params={"hint": f"{', '.join(names)}."} if (names := self.names()) else None,
+                             headers={"content-type": "application/octet-stream"})
         data = r.json()
         return data["text"], data["ms"]
 
     async def tts(self, text: str, voice: str, speed: float) -> bytes:
-        self._last_used = time.monotonic()
-        r = await self._http.post("/tts", json={"text": text, "voice": voice, "speed": speed})
-        r.raise_for_status()
-        return r.content
+        return (await self._post("/tts", json={"text": text, "voice": voice, "speed": speed})).content
 
 
 _LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
@@ -95,7 +117,7 @@ def sounds_finished(text: str) -> bool:
     if not text.endswith((".", "?", "!")) or text.endswith("..."):
         return False
     words = re.findall(r"[\w']+", text.lower())
-    # One word may just be the end of the wake word, before the actual question.
+    # One word may just be how it starts: "Kaira."
     return len(words) >= 2 and words[-1] not in _UNFINISHED
 
 

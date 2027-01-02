@@ -1,10 +1,10 @@
-"""HTTP/WebSocket API, origin checks, reminder delivery and backups."""
+"""HTTP/WebSocket API, origin checks and the daily copy of the database."""
 
 import asyncio
-import datetime as dt
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -23,9 +23,9 @@ def client():
 
 # ---------- origin checks ----------
 def test_other_websites_cannot_change_settings(client):
-    assert client.post("/api/settings", json={"mode": "ptt"}, headers=EVIL).status_code == 403
-    assert client.post("/api/settings", json={"mode": "ptt"}, headers=GOOD).json()["mode"] == "ptt"
-    assert client.post("/api/settings", json={"mode": "wake"}).status_code == 200  # scripts send no Origin
+    assert client.patch("/api/settings", json={"speed": 1.3}, headers=EVIL).status_code == 403
+    assert client.patch("/api/settings", json={"speed": 1.3}, headers=GOOD).json()["speed"] == 1.3
+    assert client.patch("/api/settings", json={"speed": 1.05}).status_code == 200  # scripts send no Origin
 
 
 def test_other_websites_cannot_open_the_voice_socket(client):
@@ -34,12 +34,69 @@ def test_other_websites_cannot_open_the_voice_socket(client):
             ws.receive_json()
 
 
-def test_dashboard_socket_gets_hello_and_widgets(client):
+def test_a_client_gets_hello_and_everything_it_shows(client):
     with client.websocket_connect("/ws", headers=GOOD) as ws:
         hello = ws.receive_json()
-        assert hello["type"] == "hello" and "settings" in hello and hello["claude"]["ready"] is False
-        widgets = {ws.receive_json()["name"] for _ in range(4)}
-        assert widgets == {"system", "reminders", "weather", "memory"}
+        assert hello["type"] == "hello" and hello["claude"]["ready"] is False
+        assert set(hello["settings"]) == {"user_name", "voice", "speed", "barge_in"}
+        assert ws.receive_json() == {"type": "speech", "ok": False, "voices": []}
+        assert ws.receive_json() == {"type": "widget", "name": "memory", "data": {"facts": [], "most": 60}}
+        assert ws.receive_json() == {"type": "widget", "name": "friday", "data": None}   # this Kaira has no desk
+        assert ws.receive_json() == {"type": "mood", "value": "unwell"}   # and no login
+
+
+def test_the_answer_is_there_when_the_phone_is_back(client, monkeypatch):
+    go = []
+
+    async def ask(_text, **_read):
+        yield {"type": "text", "text": "It rains. "}
+        while not go:
+            await asyncio.sleep(0.01)
+        yield {"type": "text", "text": "Take a coat."}
+    monkeypatch.setattr(main.ctx.brain, "ask", ask)
+
+    def lines(ws, wanted):
+        while (message := ws.receive_json())["type"] != "transcript" or not wanted(message):
+            pass
+        return message["text"]
+    with client.websocket_connect("/ws", headers=GOOD) as ws:
+        ws.send_json({"type": "text", "text": "Do I need a coat?"})
+        assert lines(ws, lambda m: m["role"] == "assistant") == "It rains."
+    with client.websocket_connect("/ws", headers=GOOD) as ws:   # the connection broke and is back
+        assert [m["text"] for m in ws.receive_json()["history"]] == ["Do I need a coat?"]
+        go.append(True)
+        assert lines(ws, lambda m: m["final"]) == "It rains. Take a coat."
+    assert [m["text"] for m in main.ctx.db.recent_messages()] == ["Do I need a coat?", "It rains. Take a coat."]
+    main.ctx.db.clear_messages()
+
+
+def test_the_page_hears_when_claude_is_back(monkeypatch):
+    """After one failed answer, it went on saying that Claude can't be reached, also while she was answering again."""
+    monkeypatch.setattr(main, "MOOD_S", 0.01)
+    brain = SimpleNamespace(ready=False, error="Could not start Claude Code", model="haiku")
+    ctx = SimpleNamespace(brain=brain)
+    ctx.claude_status = lambda: main.Context.claude_status(ctx)
+    got = []
+
+    class Page:
+        closed = False
+
+        async def show_mood(self):
+            pass
+
+        async def send(self, msg):
+            got.append(msg)
+
+    async def run():
+        work = asyncio.create_task(main.Hub(ctx).watch_mood(page := Page()))
+        await asyncio.sleep(0.05)
+        assert got == []
+        brain.ready, brain.error = True, None
+        await asyncio.sleep(0.05)
+        page.closed = True
+        await work
+    asyncio.run(run())
+    assert got == [{"type": "claude", "ready": True, "error": None, "model": "haiku"}]
 
 
 def test_speech_models_are_warmed_up_before_the_dashboard_has_loaded(client, monkeypatch):
@@ -49,128 +106,52 @@ def test_speech_models_are_warmed_up_before_the_dashboard_has_loaded(client, mon
         assert ws.receive_json()["type"] == "hello" and warmed
 
 
-# ---------- memory API ----------
-def test_memory_crud(client):
-    fact = client.post("/api/memory", json={"text": "Prefers tea", "category": "preferences"}, headers=GOOD).json()
-    assert fact["source"] == "dashboard"
-    edited = client.patch(f"/api/memory/{fact['id']}", json={"text": "Prefers coffee"}, headers=GOOD).json()
-    assert edited["text"] == "Prefers coffee" and edited["category"] == "preferences"
-    assert any(f["id"] == fact["id"] for f in client.get("/api/memory").json()["facts"])
-    assert client.delete(f"/api/memory/{fact['id']}", headers=GOOD).status_code == 200
-    assert client.delete(f"/api/memory/{fact['id']}", headers=GOOD).status_code == 404
-    assert client.post("/api/memory", json={"text": ""}, headers=GOOD).status_code == 422
-    assert client.post("/api/memory", json={"text": "x"}, headers=EVIL).status_code == 403
+def test_the_page_opens_at_once_while_speech_is_away(client, monkeypatch):
+    async def endless(*_, **__):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(main.ctx.speech._http, "get", endless)
+    start = time.monotonic()
+    with client.websocket_connect("/ws", headers=GOOD) as ws:
+        assert ws.receive_json()["type"] == "hello" and ws.receive_json()["type"] == "speech"
+    assert time.monotonic() - start < 1
+    assert client.get("/api/health").json()["ok"] and time.monotonic() - start < 4  # Docker's check gives up after 5
 
 
-# ---------- reminder delivery ----------
-class FakeSession:
-    def __init__(self):
-        self.closed = False
-        self.connected_at = time.monotonic()
-        self.sent, self.spoken = [], []
-
-    async def send(self, msg):
-        self.sent.append(msg)
-
-    async def announce(self, text):
-        self.spoken.append(text)
-        return True
-
-
-def run_check(hub):
-    async def go():
-        await hub.check_reminders()
-        await asyncio.sleep(0)  # let the announce task run
-    asyncio.run(go())
+def test_speech_that_came_back_while_no_page_was_open_is_noticed_at_once(client, monkeypatch):
+    async def there(*_, **__):
+        return httpx.Response(200, json={"voices": ["ryan"]}, request=httpx.Request("GET", "http://models/voices"))
+    monkeypatch.setattr(main.ctx.speech, "ok", False)
+    monkeypatch.setattr(main.ctx.speech, "voices", [])
+    monkeypatch.setattr(main.ctx.speech, "warm_soon", lambda: None)
+    monkeypatch.setattr(main.ctx.speech._http, "get", there)
+    start = time.monotonic()
+    with client.websocket_connect("/ws", headers=GOOD) as ws:
+        news = []
+        while len(news) < 2:
+            message = ws.receive_json()
+            if message["type"] == "speech":
+                news.append(message)
+    assert [(n["ok"], n["voices"]) for n in news] == [(False, []), (True, ["ryan"])] and time.monotonic() - start < 3
 
 
-def fake_ctx(db):
-    async def widget(name):
-        return db.list_reminders() if name == "reminders" else None
-    return SimpleNamespace(db=db, widget=widget)
+def test_what_is_gone_answers_nothing(client):
+    for path in ("briefing", "reminders/1/done", "notes", "connections", "memory"):
+        assert client.post(f"/api/{path}", json={}, headers=GOOD).status_code in (404, 405)
 
 
-def make_hub(db):
-    hub = main.Hub(fake_ctx(db))
-    session = FakeSession()
-    hub.sessions.add(session)
-    return hub, session
-
-
-def due_in(minutes):
-    return (dt.datetime.now() + dt.timedelta(minutes=minutes)).isoformat(timespec="minutes")
-
-
-def test_reminder_waits_for_confirmation_and_resends(db, monkeypatch):
-    hub, session = make_hub(db)
-    rid = db.add_reminder("Take tablets", due_in(-1))
-    run_check(hub)
-    assert [m["id"] for m in session.sent] == [rid] and session.spoken == ["Reminder: Take tablets."]
-
-    run_check(hub)  # not confirmed yet, but too soon to resend
-    assert len(session.sent) == 1
-
-    monkeypatch.setattr(main, "ALERT_RESEND_S", 0)
-    run_check(hub)  # still not confirmed: banner again, no second announcement
-    assert len(session.sent) == 2 and len(session.spoken) == 1
-
-    asyncio.run(hub.ack_alert(rid))
-    assert db.due_reminders(due_in(1)) == []
-    run_check(hub)
-    assert len(session.sent) == 2
-
-
-def test_repeating_reminder_alert_moves_to_tomorrow(db):
-    hub, session = make_hub(db)
-    rid = db.add_reminder("Tablets", due_in(-1), "daily")
-    run_check(hub)
-    asyncio.run(hub.ack_alert(rid))
-    nxt = db.get_reminder(rid)
-    assert not nxt["done"] and nxt["due"][:10] == (dt.date.today() + dt.timedelta(days=1)).isoformat()
-    assert {m.get("name") for m in session.sent} >= {"reminders"}  # the widget shows the new time
-
-
-def test_banner_done_for_repeating_reminder_keeps_tomorrow(client):
-    rid = main.ctx.db.add_reminder("Tablets", due_in(-1), "daily")
-    first = main.ctx.db.get_reminder(rid)["due"]
-    main.ctx.db.alert_delivered(rid)
-    tomorrow = main.ctx.db.get_reminder(rid)["due"]
-    assert client.post(f"/api/reminders/{rid}/done?occurrence={first}", headers=GOOD).json()["ok"]
-    assert main.ctx.db.get_reminder(rid)["due"] == tomorrow
-    client.delete(f"/api/reminders/{rid}", headers=GOOD)
-
-
-def test_play_briefing_needs_an_open_dashboard(client):
-    assert client.post("/api/briefing", headers=GOOD).status_code == 409
-    assert client.post("/api/briefing", headers=EVIL).status_code == 403
-
-
-def test_reminder_without_dashboard_stays_pending(db):
-    hub = main.Hub(fake_ctx(db))
-    rid = db.add_reminder("Call Mom", due_in(-1))
-    run_check(hub)
-    assert [r["id"] for r in db.due_reminders(due_in(1))] == [rid]
-
-
-def test_late_and_stale_reminders(db):
-    hub, session = make_hub(db)
-    db.add_reminder("Late one", due_in(-30))
-    stale = db.add_reminder("Ancient", due_in(-60 * 24))
-    future = db.add_reminder("Later", due_in(30))
-    run_check(hub)
-    assert session.spoken[0].startswith("Reminder from ")
-    assert [m["text"] for m in session.sent] == ["Late one"]
-    pending = {r["id"] for r in db.due_reminders(due_in(60))}
-    assert stale not in pending and future in pending
-
-
-def test_snooze_resets_delivery(db, client):
-    hub = main.ctx.hub
-    rid = main.ctx.db.add_reminder("Stretch", due_in(-1))
-    hub._alerts_sent[rid] = time.monotonic()
-    r = client.post(f"/api/reminders/{rid}/snooze?minutes=10", headers=GOOD).json()
-    assert r["ok"] and rid not in hub._alerts_sent
-    client.delete(f"/api/reminders/{rid}", headers=GOOD)
+# ---------- memory ----------
+def test_the_list_can_be_looked_at_and_emptied(client):
+    db = main.ctx.db
+    first, second, _ = db.add_fact("Prefers tea"), db.add_fact("Has a sister called Anu"), db.add_fact("Likes rain")
+    assert [f["text"] for f in client.get("/api/memory").json()["facts"]] == ["Prefers tea", "Has a sister called Anu", "Likes rain"]
+    assert client.delete(f"/api/memory/{first}", headers=EVIL).status_code == client.delete("/api/memory", headers=EVIL).status_code == 403
+    assert client.delete(f"/api/memory/{first}", headers=GOOD).status_code == 200
+    assert client.delete(f"/api/memory/{first}", headers=GOOD).status_code == 404
+    assert [f["id"] for f in db.list_facts()][0] == second
+    db.add_message("user", "Hello")
+    assert client.delete("/api/memory", headers=GOOD).json()["ok"] and db.list_facts() == []
+    assert db.recent_messages()   # the conversation stays
+    db.clear_messages()
 
 
 # ---------- backups ----------

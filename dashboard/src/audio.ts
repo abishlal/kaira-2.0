@@ -111,27 +111,6 @@ export class Player {
     }
   }
 
-  /** Two-note chime before a reminder; pushes queued speech back so they don't overlap. */
-  chime(): void {
-    this.unlock();
-    const ctx = this.ctx!;
-    const t = ctx.currentTime + 0.02;
-    [880, 1318.5].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.value = freq;
-      const start = t + i * 0.18;
-      gain.gain.setValueAtTime(0, start);
-      gain.gain.linearRampToValueAtTime(0.25, start + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.5);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(start);
-      osc.stop(start + 0.55);
-    });
-    this.nextTime = Math.max(this.nextTime, t + 0.75);
-  }
-
   /** Backend finished sending this reply. */
   markEnd(): void {
     this.playHeld();

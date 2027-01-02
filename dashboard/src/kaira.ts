@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic, Player } from "./audio";
 
+/** What this page and Kaira's program say to each other is described in the README, under "Another client". */
 export type KState = "idle" | "listening" | "thinking" | "speaking";
-export type Mode = "wake" | "handsfree" | "ptt";
+export type Mood = "unwell" | "petted" | "worried" | "asking" | "happy" | "curious" | "asleep" | "awake";
+export type MicState = "off" | "starting" | "on";
 
 export interface Msg {
   id: string;
@@ -13,17 +15,10 @@ export interface Msg {
 }
 
 export interface Settings {
-  mode: Mode;
+  user_name: string;
   voice: string;
   speed: number;
   barge_in: boolean;
-  city: string;
-  model: "haiku" | "sonnet" | "opus";
-  wake_threshold: number;
-  user_name: string;
-  briefing_enabled: boolean;
-  briefing_time: string;
-  briefing_days: number[];
 }
 
 export interface ClaudeStatus {
@@ -32,117 +27,84 @@ export interface ClaudeStatus {
   model: string;
 }
 
-export interface SystemStats {
-  cpu: number;
-  cores: number;
-  mem_used_gb: number;
-  mem_total_gb: number;
-  mem_pct: number;
-  disk_pct: number;
-  uptime_h: number;
+/** Her small memory, and how many lines fit in. */
+export interface Memory {
+  facts: { id: number; text: string }[];
+  most: number;
 }
 
-export interface WeatherDay {
-  date: string;
-  max: number;
-  min: number;
-  rain_chance: number;
-  condition: string;
-  code: number;
-}
-
-export interface Weather {
-  place?: string;
-  temp?: number;
-  feels_like?: number;
-  humidity?: number;
-  wind_kmh?: number;
-  condition?: string;
-  code?: number;
-  days?: WeatherDay[];
-  error?: string;
-}
-
-export interface Reminder {
+export interface FridayJob {
   id: number;
   text: string;
-  due: string | null;
-  done: number;
-  repeat?: string | null;
-  repeat_label?: string | null;
+  state: "queued" | "running" | "waiting" | "finished" | "failed" | "stopped" | "unanswered";
+  answer: string | null;
+  question: string | null;
 }
 
-export interface Latency {
-  stt_ms?: number;
-  first_token_ms?: number;
-  first_audio_ms?: number;
-  brain_ms?: number;
-  total_ms?: number;
+export interface FridayInfo {
+  here: boolean;
+  stopped: boolean;
+  troubles: string[];
+  jobs: FridayJob[];
 }
 
-export interface Fact {
-  id: number;
-  text: string;
-  category: string;
-  source: string;
-  created: number;
-  updated: number;
+/** A request whose error message can be shown to the user. */
+async function request<T>(path: string, method: string, body?: object): Promise<T> {
+  const r = await fetch(path, {
+    method,
+    headers: body && { "content-type": "application/json" },
+    body: body && JSON.stringify(body),
+  }).catch(() => {
+    throw new Error("Kaira can't be reached.");
+  });
+  const answer = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof answer.detail === "string" ? answer.detail : "That didn't work.");
+  return answer as T;
 }
 
-export interface Alert {
-  id: number;
-  text: string;
-  due: string;
-  late: boolean;
-}
-
-interface HistoryRow {
-  id: number;
-  role: "user" | "assistant";
-  text: string;
-}
-
-/** Android only allows notifications through the service worker; desktop uses it too when it's there. */
-async function notify(body: string, tag: string) {
-  const options = { body, tag, icon: "/icon-192.png" };
-  const reg = await navigator.serviceWorker?.getRegistration();
-  if (reg?.active) await reg.showNotification("Kaira reminder", options);
-  else new Notification("Kaira reminder", options);
-}
+export const forget = (id: number) => request<object>(`/api/memory/${id}`, "DELETE");
+export const forgetEverything = () => request<object>("/api/memory", "DELETE");
 
 export function useKaira() {
-  const [connected, setConnected] = useState(false);
+  const [connected, setConnected] = useState<boolean | null>(null); // null = the first try is still going on
   const [state, setState] = useState<KState>("idle");
+  const [mood, setMood] = useState<Mood>("awake");
   const [messages, setMessages] = useState<Msg[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [voices, setVoices] = useState<string[]>([]);
   const [claude, setClaude] = useState<ClaudeStatus | null>(null);
-  const [modelsOk, setModelsOk] = useState(false);
-  const [wakeWord, setWakeWord] = useState("hey jarvis");
-  const [wakeOk, setWakeOk] = useState(true);
-  const [system, setSystem] = useState<SystemStats | null>(null);
-  const [weather, setWeather] = useState<Weather | null>(null);
-  const [reminders, setReminders] = useState<Reminder[]>([]);
-  const [latency, setLatency] = useState<Latency[]>([]);
+  const [speechOk, setSpeechOk] = useState(false);
+  const [memory, setMemory] = useState<Memory>({ facts: [], most: 0 });
+  const [friday, setFriday] = useState<FridayInfo | null>(null); // null = this Kaira was set up without Friday
   const [tool, setTool] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [micOn, setMicOn] = useState(false);
-  const [wakeFlash, setWakeFlash] = useState(0);
-  const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [facts, setFacts] = useState<Fact[]>([]);
+  const [micState, setMicState] = useState<MicState>("off");
 
   const ws = useRef<WebSocket | null>(null);
   const player = useRef(new Player());
   const mic = useRef<Mic | null>(null);
-  const alertIds = useRef(new Set<number>());
+  const micStarting = useRef(false);
 
   const send = useCallback((msg: object) => {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify(msg));
   }, []);
 
   useEffect(() => {
-    player.current.onStarted = () => send({ type: "playback_started" }); // for the backend's timing log
+    player.current.onStarted = () => send({ type: "playback_started" }); // for the program's timing log
     player.current.onDrained = () => send({ type: "playback_done" });
+  }, [send]);
+
+  const stopMic = useCallback(() => {
+    mic.current?.stop();
+    mic.current = null;
+    setMicState("off");
+  }, []);
+
+  // While nobody sees this page, Kaira tells how a job went on Telegram instead.
+  useEffect(() => {
+    const tell = () => send({ type: "visible", value: !document.hidden });
+    document.addEventListener("visibilitychange", tell);
+    return () => document.removeEventListener("visibilitychange", tell);
   }, [send]);
 
   useEffect(() => {
@@ -167,12 +129,16 @@ export function useKaira() {
       sock.onopen = () => {
         setConnected(true);
         setError(null);
+        if (document.hidden) sock.send(JSON.stringify({ type: "visible", value: false }));
       };
       sock.onclose = () => {
+        if (stopped) return;
         setConnected(false);
         setState("idle");
+        setTool(null);
         player.current.stop();
-        if (!stopped) retry = setTimeout(connect, 2000);
+        stopMic();
+        retry = setTimeout(connect, 2000);
       };
       sock.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -183,18 +149,18 @@ export function useKaira() {
         switch (m.type) {
           case "hello":
             setSettings(m.settings);
-            setVoices(m.voices);
             setClaude(m.claude);
-            setModelsOk(m.models);
-            setWakeWord(m.wake_word);
-            setWakeOk(m.wake_ok);
             setMessages(
-              (m.history as HistoryRow[]).map((h) => ({ id: `h${h.id}`, role: h.role, text: h.text, final: true })),
+              (m.history as { id: number; role: Msg["role"]; text: string }[])
+                .map((h) => ({ id: `h${h.id}`, role: h.role, text: h.text, final: true })),
             );
             break;
           case "state":
             setState(m.value);
             if (m.value === "idle" || m.value === "listening") setTool(null);
+            break;
+          case "mood":
+            setMood(m.value);
             break;
           case "transcript":
             upsert({ id: m.id, role: m.role, text: m.text, final: m.final, interrupted: m.interrupted });
@@ -202,8 +168,12 @@ export function useKaira() {
           case "tool":
             setTool(m.label);
             break;
-          case "wake":
-            setWakeFlash(Date.now());
+          case "speech":
+            setSpeechOk(m.ok);
+            setVoices(m.voices);
+            break;
+          case "mic_off": // this conversation is over
+            stopMic();
             break;
           case "interrupt":
             player.current.stop();
@@ -211,14 +181,9 @@ export function useKaira() {
           case "audio_end":
             player.current.markEnd();
             break;
-          case "latency":
-            setLatency((prev) => [...prev, m as Latency].slice(-12));
-            break;
           case "widget":
-            if (m.name === "system") setSystem(m.data);
-            else if (m.name === "weather") setWeather(m.data);
-            else if (m.name === "reminders") setReminders(m.data);
-            else if (m.name === "memory") setFacts(m.data);
+            if (m.name === "memory") setMemory(m.data);
+            else if (m.name === "friday") setFriday(m.data);
             break;
           case "settings":
             setSettings(m.settings);
@@ -228,21 +193,7 @@ export function useKaira() {
             break;
           case "cleared":
             setMessages([]);
-            setLatency([]);
             break;
-          case "alert": {
-            const a: Alert = { id: m.id, text: m.text, due: m.due, late: m.late };
-            const isNew = !alertIds.current.has(a.id);
-            alertIds.current.add(a.id);
-            setAlerts((prev) => [...prev.filter((p) => p.id !== a.id), a]);
-            // Tell the backend the alert reached the screen; until then it keeps resending.
-            sock.send(JSON.stringify({ type: "alert_ack", id: a.id }));
-            if (isNew) player.current.chime();
-            if (document.hidden && "Notification" in window && Notification.permission === "granted") {
-              notify(a.text, `kaira-${a.id}`).catch((e) => console.warn("notification failed", e));
-            }
-            break;
-          }
           case "error":
             setError(m.message);
             break;
@@ -256,29 +207,28 @@ export function useKaira() {
       clearTimeout(retry);
       ws.current?.close();
     };
-  }, []);
+  }, [stopMic]);
 
-  const startMic = useCallback(async () => {
-    player.current.unlock();
-    // Lets reminders show up as system notifications when this tab is in the background.
-    if ("Notification" in window && Notification.permission === "default") void Notification.requestPermission();
-    if (mic.current) return;
+  const startMic = useCallback(async (): Promise<boolean> => {
     const m = new Mic();
+    micStarting.current = true;
+    setMicState("starting");
     try {
       await m.start((pcm) => {
         if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(pcm);
       });
+      if (ws.current?.readyState !== WebSocket.OPEN) throw new Error("the connection to Kaira is gone.");
       mic.current = m;
-      setMicOn(true);
+      setMicState("on");
+      return true;
     } catch (e) {
+      m.stop();
+      setMicState("off");
       setError(`Microphone unavailable: ${(e as Error).message}`);
+      return false;
+    } finally {
+      micStarting.current = false;
     }
-  }, []);
-
-  const stopMic = useCallback(() => {
-    mic.current?.stop();
-    mic.current = null;
-    setMicOn(false);
   }, []);
 
   const sendText = useCallback(
@@ -290,12 +240,17 @@ export function useKaira() {
     [send],
   );
 
-  const pttDown = useCallback(() => {
+  /** The Talk button: starts a question, or ends one without waiting for the pause. */
+  const talk = useCallback(async () => {
+    if (micStarting.current) return;
     player.current.unlock();
+    if (state === "listening") {
+      send({ type: "talk", on: false });
+      return;
+    }
     player.current.stop();
-    send({ type: "ptt", down: true });
-  }, [send]);
-  const pttUp = useCallback(() => send({ type: "ptt", down: false }), [send]);
+    if (mic.current || (await startMic())) send({ type: "talk", on: true });
+  }, [send, startMic, state]);
 
   const cancel = useCallback(() => {
     player.current.stop();
@@ -307,68 +262,22 @@ export function useKaira() {
     send({ type: "reset" });
   }, [send]);
 
+  const touch = useCallback(() => send({ type: "touch" }), [send]);
+
   const updateSettings = useCallback(async (patch: Partial<Settings>) => {
     setSettings((s) => (s ? { ...s, ...patch } : s));
-    const r = await fetch("/api/settings", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(patch),
-    });
-    if (r.ok) setSettings(await r.json());
+    try {
+      setSettings(await request<Settings>("/api/settings", "PATCH", patch));
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }, []);
-
-  const reminderAction = useCallback(async (id: number, action: "done" | "delete") => {
-    await fetch(action === "done" ? `/api/reminders/${id}/done` : `/api/reminders/${id}`, {
-      method: action === "done" ? "POST" : "DELETE",
-    });
-  }, []);
-
-  const alertAction = useCallback(async (id: number, action: "done" | "snooze" | "dismiss", due?: string) => {
-    setAlerts((prev) => prev.filter((a) => a.id !== id));
-    // `occurrence` tells the backend which time this banner was for, so a repeating reminder isn't skipped twice.
-    const occurrence = due ? `?occurrence=${encodeURIComponent(due)}` : "";
-    if (action === "done") await fetch(`/api/reminders/${id}/done${occurrence}`, { method: "POST" });
-    if (action === "snooze") await fetch(`/api/reminders/${id}/snooze?minutes=10`, { method: "POST" });
-  }, []);
-
-  const playBriefing = useCallback(async (): Promise<string | null> => {
-    const r = await fetch("/api/briefing", { method: "POST" });
-    if (r.ok) return null;
-    const body = await r.json().catch(() => ({}));
-    return body.detail ?? "Couldn't start the briefing.";
-  }, []);
-
-  const memory = {
-    add: async (text: string, category: string) => {
-      const r = await fetch("/api/memory", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text, category }),
-      });
-      if (!r.ok) throw new Error("Couldn't save");
-    },
-    edit: async (id: number, patch: { text?: string; category?: string }) => {
-      const r = await fetch(`/api/memory/${id}`, {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      if (!r.ok) throw new Error("Couldn't update");
-    },
-    remove: async (id: number) => {
-      const r = await fetch(`/api/memory/${id}`, { method: "DELETE" });
-      if (!r.ok) throw new Error("Couldn't delete");
-    },
-  };
 
   const levels = useCallback(() => ({ mic: mic.current?.level ?? 0, out: player.current.level() }), []);
 
   return {
-    connected, state, messages, settings, voices, claude, modelsOk, wakeWord, wakeOk, system, weather,
-    reminders, latency, tool, error, micOn, wakeFlash, alerts, facts, memory,
-    startMic, stopMic, sendText, pttDown, pttUp, cancel, reset, updateSettings, reminderAction, alertAction, playBriefing, levels,
+    connected, state, mood, messages, settings, voices, claude, speechOk, memory, friday, tool, error, micState,
+    talk, sendText, cancel, reset, touch, updateSettings, levels,
     clearError: () => setError(null),
   };
 }
-
-export type Kaira = ReturnType<typeof useKaira>;

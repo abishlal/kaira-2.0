@@ -1,0 +1,22 @@
+{
+  "folder": "/srv/apps/kaira/hands",
+  "helper": "python:3.12-slim",
+  "portainer": "http://127.0.0.1:9000",
+  "mine": ["you"],
+  "backup": {"program": "/pretend-backup.sh", "from": "03:00", "to": "03:45"},
+  "apps": {
+    "site": {"name": "Portfolio", "containers": ["portfolio"], "update": ["portfolio"], "port": 8080},
+    "second": {"name": "Portfolio Test", "containers": ["portfolio_test"], "port": [8084], "ready_s": 150, "may": ["restart", "stop", "start"]},
+    "vault": {"name": "Passwords", "containers": ["passwords"], "update": ["passwords"], "port": 8081,
+              "data": {"passwords": ["/data/db.sqlite3", "/data/db.sqlite3-wal", "/data/db.sqlite3-shm"]},
+              "careful": "You can't open your passwords in the meantime."},
+    "photos": {"name": "Imagio", "containers": ["imagio_machine_learning", "imagio_server"], "behind": ["imagio_postgres"],
+               "update": ["imagio_server", "imagio_machine_learning"], "port": 8083,
+               "data": {"imagio_postgres": ["/var/lib/postgresql"]},
+               "when_off": "The nightly backup reports a problem as long as it's off.",
+               "on_update": "Your photos themselves aren't copied; last night's backup has them."},
+    "tunnel": {"name": "Tunnel", "containers": ["Tunnel"], "update": ["Tunnel"],
+               "careful": "None of your websites can be reached from outside in the meantime."},
+    "game": {"name": "Game", "containers": ["game-client-1"], "update": ["game-client-1"], "port": 8082}
+  }
+}
